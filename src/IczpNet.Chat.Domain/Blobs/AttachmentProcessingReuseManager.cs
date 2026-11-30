@@ -713,6 +713,11 @@ public class AttachmentProcessingReuseManager(
             return 0;
         }
 
+        // 背景工作线程 tick 无环境 UoW，仓储访问必须自带独立 UoW；
+        // 否则解析到的 DbContext 生命周期不受控，查询执行时会遇到已释放实例。
+        var uowManager = LazyServiceProvider.LazyGetRequiredService<IUnitOfWorkManager>();
+        using var uow = uowManager.Begin(requiresNew: true, isTransactional: false);
+
         var now = Clock.Now;
         var resultQuery = await resultRepository.GetQueryableAsync();
         var recoverableResultIds = resultQuery
@@ -753,6 +758,7 @@ public class AttachmentProcessingReuseManager(
             enqueued++;
         }
 
+        await uow.CompleteAsync(cancellationToken);
         return enqueued;
     }
 }
