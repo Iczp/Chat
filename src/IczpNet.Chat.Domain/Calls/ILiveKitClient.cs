@@ -19,16 +19,7 @@ public class LiveKitParticipantInfo
     public string Name { get; set; }
     public string Metadata { get; set; }
     /// <summary>0=JOINING, 1=JOINED, 2=ACTIVE, 3=DISCONNECTED</summary>
-    [System.Text.Json.Serialization.JsonConverter(typeof(System.Text.Json.Serialization.JsonStringEnumConverter))]
-    public LiveKitParticipantState State { get; set; }
-}
-
-public enum LiveKitParticipantState
-{
-    Joining,
-    Joined,
-    Active,
-    Disconnected
+    public int State { get; set; }
 }
 
 public interface ILiveKitClient

@@ -58,20 +58,6 @@ public class CallProtocolAndToken_Tests
         Assert.False(client.ValidateWebhookSignature($"Bearer {headerB64}.{payloadB64}.{sigB64}", body + "tampered"));
     }
 
-    [Theory]
-    [InlineData("\"ACTIVE\"", LiveKitParticipantState.Active)]
-    [InlineData("\"JOINED\"", LiveKitParticipantState.Joined)]
-    [InlineData("2", LiveKitParticipantState.Active)]
-    [InlineData("3", LiveKitParticipantState.Disconnected)]
-    public void LiveKit_participant_state_accepts_Twirp_JSON(string stateJson, LiveKitParticipantState expected)
-    {
-        var participant = JsonSerializer.Deserialize<LiveKitParticipantInfo>(
-            $$"""{"state":{{stateJson}}}""", new JsonSerializerOptions(JsonSerializerDefaults.Web));
-
-        Assert.NotNull(participant);
-        Assert.Equal(expected, participant.State);
-    }
-
     private static string Base64Url(byte[] bytes)
         => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 }

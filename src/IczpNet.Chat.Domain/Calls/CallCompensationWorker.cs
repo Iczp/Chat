@@ -63,7 +63,7 @@ public class CallCompensationWorker : AsyncPeriodicBackgroundWorkerBase
                     var matched = lkParticipants.FirstOrDefault(lp =>
                         !string.IsNullOrWhiteSpace(p.DeviceId)
                         && lp.Identity == $"{p.OwnerId}:{p.DeviceId}"
-                        && lp.State == LiveKitParticipantState.Active); // 2 = ACTIVE（严格排除 JOINING=0 / JOINED=1）
+                        && lp.State == 2); // 2 = ACTIVE（严格排除 JOINING=0 / JOINED=1）
 
                     if (matched != null)
                     {
@@ -123,8 +123,15 @@ public class CallCompensationWorker : AsyncPeriodicBackgroundWorkerBase
                             DurationSeconds = call.DurationSeconds,
                             HadScreenShare = call.HadScreenShare
                         };
-                        var msg = await messageManager.CreateCallSummaryAsync(senderUnit, contentObj,
-                            call.SummaryClientMessageId);
+                        var jsonContent = System.Text.Json.JsonSerializer.Serialize(contentObj);
+                        var msg = await messageManager.CreateMessageAsync(
+                            senderUnit,
+                            m =>
+                            {
+                                m.SetContentJson(jsonContent);
+                                return Task.FromResult<IczpNet.Chat.MessageSections.IContentEntity>(null!);
+                            },
+                            clientMessageId: call.SummaryClientMessageId);
                         summaryMessageId = msg.Id;
                     }
 
