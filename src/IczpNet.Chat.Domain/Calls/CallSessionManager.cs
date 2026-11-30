@@ -67,8 +67,16 @@ public class CallSessionManager(
             return await ReissueJoinResultAsync(existingIdem.CallId, input.SenderSessionUnitId, deviceId, deviceSessionId, cancellationToken);
 
         var targets = input.TargetSessionUnitIds.Where(x => x != input.SenderSessionUnitId).Distinct().ToList();
-        if (input.CallMode == CallMode.Direct && targets.Count != 1)
-            throw new BusinessException(CallErrorCodes.InvalidStateTransition);
+        if (input.CallMode == CallMode.Direct)
+        {
+            var peers = await sessionUnitManager.BatchGetListAsync(query => query.Where(x =>
+                x.OwnerId == senderUnit.DestinationId && x.DestinationId == senderUnit.OwnerId
+                && x.SessionId == input.SessionId && x.Id != senderUnit.Id),
+                cancellationToken: cancellationToken);
+            if (peers.Count != 1 || targets.Any(id => id != peers[0].Id))
+                throw new BusinessException(CallErrorCodes.InvalidStateTransition);
+            targets = [peers[0].Id];
+        }
         if (input.CallMode == CallMode.Group && (targets.Count == 0 || 1 + targets.Count > Options.MaxGroupParticipants))
             throw new BusinessException(CallErrorCodes.RoomFull);
 
@@ -639,12 +647,12 @@ public class CallSessionManager(
                 x => x.CallId == input.CallId && x.SessionUnitId == input.SessionUnitId,
                 cancellationToken: cancellationToken);
 
-            if (participant != null)
-            {
-                participant.Status = CallParticipantStatus.Left;
-                participant.IsActiveBusy = false;
-                participant.LeftAt = clock.Now;
-            }
+            if (participant == null || participant.DeviceId != deviceId)
+                throw new BusinessException(CallErrorCodes.DeviceNotAuthorized);
+
+            participant.Status = CallParticipantStatus.Left;
+            participant.IsActiveBusy = false;
+            participant.LeftAt = clock.Now;
 
             if (record.CallMode == CallMode.Direct)
             {

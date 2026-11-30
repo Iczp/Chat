@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
+using IczpNet.Chat.Blobs;
 using IczpNet.Chat.ChatObjects;
 using IczpNet.Chat.SessionUnits;
 using Microsoft.AspNetCore.Authorization;
@@ -45,7 +46,16 @@ public class CallAppService(CallSessionManager callSessionManager) : Application
     {
         var (userId, deviceId, deviceSessionId) = ResolveAuthenticatedDevice();
         var unit = await EnsureSessionUnitOwnershipAsync(input.SenderSessionUnitId, userId);
-        return await callSessionManager.InviteAsync(input, unit.OwnerId, deviceId, deviceSessionId);
+        try
+        {
+            return await callSessionManager.InviteAsync(input, unit.OwnerId, deviceId, deviceSessionId);
+        }
+        catch (Exception exception) when (
+            BlobDbExceptionHelper.IsUniqueConstraintViolation(exception) &&
+            exception.GetBaseException().Message.Contains("UX_Chat_CallParticipant_ActiveOwner", StringComparison.Ordinal))
+        {
+            throw new BusinessException(CallErrorCodes.AlreadyBusy, innerException: exception);
+        }
     }
 
     public async Task<CallJoinResultDto> AcceptAsync(CallAcceptInput input)

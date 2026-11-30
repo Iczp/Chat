@@ -33,7 +33,7 @@ public class LiveKitHttpClient(
     public async Task DeleteRoomAsync(string roomName, CancellationToken cancellationToken = default)
     {
         var payload = new { room = roomName };
-        using var resp = await PostTwirpAsync("DeleteRoom", payload, new { roomAdmin = true, room = roomName }, cancellationToken);
+        using var resp = await PostTwirpAsync("DeleteRoom", payload, new { roomCreate = true }, cancellationToken);
         if (resp.StatusCode == HttpStatusCode.NotFound) return;
         resp.EnsureSuccessStatusCode();
     }
