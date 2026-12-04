@@ -16,6 +16,18 @@ public class ChatSettingDefinitionProvider : SettingDefinitionProvider
          */
 
         context.Add(new SettingDefinition(nameof(ChatSettings.GroupName), "www.iczp.net"));
+        foreach (var name in new[]
+        {
+            ChatSettings.CallRecordingEnabled,
+            ChatSettings.CallRecordingMode,
+            ChatSettings.CallRecordingTrigger,
+            ChatSettings.CallRecordingMaxDurationSeconds,
+            ChatSettings.CallRecordingRetentionDays
+        })
+        {
+            context.Add(new SettingDefinition(name, displayName: L(name))
+                .WithProviders(GlobalSettingValueProvider.ProviderName));
+        }
 
         var smtpHost = context.GetOrNull(nameof(ChatSettings.GroupName));
 

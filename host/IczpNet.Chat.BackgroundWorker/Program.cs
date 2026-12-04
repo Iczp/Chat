@@ -12,6 +12,9 @@ using System.Threading.Tasks;
 using Volo.Abp;
 using Volo.Abp.AspNetCore;
 
+using IczpNet.AbpCommons.RabbitMq;
+using IczpNet.RedisDistributedEventBus;
+
 namespace IczpNet.Chat;
 
 public class Program
@@ -26,7 +29,8 @@ public class Program
             Log.Logger = new LoggerConfiguration().WithDailyLogFiles(builder.Configuration).CreateLogger();
             builder.Host.UseSerilog();
             Log.Information("Starting IczpNet.Chat.BackgroundWorker");
-            await builder.AddApplicationAsync<ChatAppDeviceBackgroundWorkerModule>();
+            await builder.AddApplicationAsync<ChatAppDeviceBackgroundWorkerModule>(options =>
+                options.UseConfiguredEventBus(builder.Configuration, "chat-worker-v1", typeof(RedisDistributedEventBusModule)));
             var app = builder.Build();
             await app.InitializeApplicationAsync();
             await app.RunAsync();

@@ -232,7 +232,11 @@ public class SessionUnitSettingManager(
         var uow = LazyServiceProvider.LazyGetRequiredService<IUnitOfWorkManager>().Current
             ?? throw new InvalidOperationException("Message deletion requires a unit of work.");
         if (!change.AlreadyApplied)
+        {
+            var setting = await GetAsync(sessionUnitId);
+            setting.InvalidateBadgeProjection();
             NotifyMessageChangeOnCommit(uow, change, sessionUnitId, CommandConsts.MessageDeleted, "Private");
+        }
         await uow.SaveChangesAsync();
         return await GetAsync(sessionUnitId);
     }

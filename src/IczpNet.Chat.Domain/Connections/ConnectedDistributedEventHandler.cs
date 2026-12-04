@@ -5,8 +5,7 @@ using System.Threading.Tasks;
 using Volo.Abp.DependencyInjection;
 using Volo.Abp.DistributedLocking;
 using Volo.Abp.Domain.Services;
-using Volo.Abp.EventBus.Distributed;
-using Volo.Abp.EventBus.Local;
+using Volo.Abp.EventBus;
 using Volo.Abp.Uow;
 
 namespace IczpNet.Chat.Connections;
@@ -14,12 +13,10 @@ namespace IczpNet.Chat.Connections;
 public class ConnectedDistributedEventHandler(
     IAbpDistributedLock abpDistributedLock,
     IUnitOfWorkManager unitOfWorkManager,
-    ILocalEventBus localEventBus,
-    IConnectionManager connectionManager) : DomainService, IDistributedEventHandler<ConnectedEto>, ITransientDependency
+    IConnectionManager connectionManager) : DomainService, ILocalEventHandler<ConnectedEto>, ITransientDependency
 {
     public IAbpDistributedLock AbpDistributedLock { get; } = abpDistributedLock;
     public IUnitOfWorkManager UnitOfWorkManager { get; } = unitOfWorkManager;
-    public ILocalEventBus LocalEventBus { get; } = localEventBus;
     public IConnectionManager ConnectionManager { get; } = connectionManager;
     public ICurrentHosted CurrentHosted => LazyServiceProvider.LazyGetRequiredService<ICurrentHosted>();
 

@@ -6,6 +6,7 @@ using IczpNet.Chat.MessageSections;
 using IczpNet.Chat.MessageSections.Messages;
 using IczpNet.Chat.MessageSections.Templates;
 using IczpNet.Chat.RedEnvelopes;
+using IczpNet.Chat.SessionUnits;
 using Microsoft.EntityFrameworkCore;
 using IczpNet.Chat.Specifications;
 using System;
@@ -21,6 +22,13 @@ namespace IczpNet.Chat.Repositories;
 
 public class MessageRepository(IDbContextProvider<ChatDbContext> dbContextProvider) : ChatRepositoryBase<Message, long>(dbContextProvider), IMessageRepository
 {
+    internal const string ClientMessageIdIndexName = "UX_Chat_Message_SenderUnit_ClientMsgId";
+
+    public bool IsClientMessageIdConflict(Exception exception) =>
+        exception is DbUpdateException update &&
+        BlobDbExceptionHelper.IsUniqueConstraintViolation(update) &&
+        update.InnerException?.Message.Contains(ClientMessageIdIndexName, StringComparison.OrdinalIgnoreCase) == true;
+
     public async Task<SessionMessageWindowCacheItem> GetReadWindowAsync(Guid sessionId, long minMessageId,
         long maxMessageId, int batchSize, bool isDescending, CancellationToken cancellationToken = default)
     {
@@ -71,6 +79,100 @@ public class MessageRepository(IDbContextProvider<ChatDbContext> dbContextProvid
         if (minMessageId.HasValue) query = query.Where(x => x.Id > minMessageId.Value);
         if (maxMessageId.HasValue) query = query.Where(x => x.Id < maxMessageId.Value);
         return await query.LongCountAsync(cancellationToken);
+    }
+
+    public async Task<SessionUnitCounterInfo> GetUnreadCountersAsync(Guid sessionUnitId, long? readMessageId = null,
+        long afterSessionSeq = 0, long? throughSessionSeq = null, CancellationToken cancellationToken = default,
+        bool? isImmersed = null)
+    {
+        var context = await GetDbContextAsync();
+        var scope = await context.SessionUnit.AsNoTracking().Where(unit => unit.Id == sessionUnitId)
+            .Select(unit => new
+            {
+                unit.OwnerId,
+                unit.SessionId,
+                EffectiveReadMessageId = readMessageId ?? unit.Setting.ReadMessageId,
+                ReadSessionSeq = context.Message
+                    .Where(message => message.SessionId == unit.SessionId &&
+                        message.Id == (readMessageId ?? unit.Setting.ReadMessageId))
+                    .Select(message => (long?)message.SessionSeq).SingleOrDefault() ?? 0,
+                unit.Setting.ClearBadgeSessionSeq,
+                unit.PublicBadge,
+                unit.PrivateBadge,
+                unit.FollowingCount,
+                unit.RemindAllCount,
+                unit.RemindMeCount,
+                Enabled = unit.Setting.IsEnabled && !unit.Setting.IsKilled && !unit.Session.IsDeleted &&
+                    (!isImmersed.HasValue || unit.Setting.IsImmersed == isImmersed)
+            }).SingleAsync(cancellationToken);
+
+        var counters = new SessionUnitCounterInfo
+        {
+            Id = sessionUnitId,
+            OwnerId = scope.OwnerId,
+            ReadMessageId = scope.EffectiveReadMessageId
+        };
+        if (!scope.Enabled || !scope.SessionId.HasValue)
+        {
+            return counters;
+        }
+        if (!scope.ClearBadgeSessionSeq.HasValue && !readMessageId.HasValue && afterSessionSeq == 0)
+        {
+            // A pre-migration zero badge is not evidence that the unit has never been cleared.
+            counters.PublicBadge = scope.PublicBadge;
+            counters.PrivateBadge = scope.PrivateBadge;
+            counters.FollowingCount = scope.FollowingCount;
+            counters.RemindAllCount = scope.RemindAllCount;
+            counters.RemindMeCount = scope.RemindMeCount;
+            return counters;
+        }
+
+        var query = context.Message.AsNoTracking()
+            .Where(message => message.SessionId == scope.SessionId &&
+                !message.IsRollbacked && !message.RollbackTime.HasValue &&
+                message.SenderSessionUnitId != sessionUnitId && message.SenderId != scope.OwnerId)
+            .Where(new OwnerMessageSpecification(scope.OwnerId, sessionUnitId).ToExpression());
+        if (scope.EffectiveReadMessageId.HasValue)
+        {
+            query = scope.ReadSessionSeq > 0
+                ? query.Where(message => message.SessionSeq > scope.ReadSessionSeq ||
+                    (message.SessionSeq == 0 && message.Id > scope.EffectiveReadMessageId.Value))
+                : query.Where(message => message.Id > scope.EffectiveReadMessageId.Value);
+        }
+        var floor = Math.Max(scope.ClearBadgeSessionSeq.GetValueOrDefault(), afterSessionSeq);
+        if (floor > 0)
+        {
+            query = query.Where(message => message.SessionSeq > floor);
+        }
+        if (throughSessionSeq.HasValue)
+        {
+            query = query.Where(message => message.SessionSeq <= throughSessionSeq.Value);
+        }
+
+        // Each fact is unique per (SessionUnitId, MessageId). Left joins keep the
+        // aggregate arguments scalar, including on SQL Server.
+        var facts = from message in query
+                    join follower in context.MessageFollower.Where(row => row.SessionUnitId == sessionUnitId)
+                        on message.Id equals follower.MessageId into followers
+                    from follower in followers.DefaultIfEmpty()
+                    join reminder in context.MessageReminder.Where(row => row.SessionUnitId == sessionUnitId)
+                        on message.Id equals reminder.MessageId into reminders
+                    from reminder in reminders.DefaultIfEmpty()
+                    select new { message.IsPrivate, message.IsRemindAll, Follower = follower != null, Reminder = reminder != null };
+        var counts = await facts.GroupBy(_ => 1).Select(messages => new
+        {
+            Public = messages.Count(message => !message.IsPrivate),
+            Private = messages.Count(message => message.IsPrivate),
+            Following = messages.Count(message => message.Follower),
+            RemindAll = messages.Count(message => message.IsRemindAll),
+            RemindMe = messages.Count(message => message.Reminder)
+        }).SingleOrDefaultAsync(cancellationToken);
+        counters.PublicBadge = counts?.Public ?? 0;
+        counters.PrivateBadge = counts?.Private ?? 0;
+        counters.FollowingCount = counts?.Following ?? 0;
+        counters.RemindAllCount = counts?.RemindAll ?? 0;
+        counters.RemindMeCount = counts?.RemindMe ?? 0;
+        return counters;
     }
 
     public async Task<bool> CanReadAsync(Guid sessionUnitId, long messageId, bool includeReferences = false,

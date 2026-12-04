@@ -6,6 +6,15 @@ public static class ChatAdminPermissions
 {
     public const string GroupName = "ChatAdmin";
 
+    public static class CallRecording
+    {
+        public const string Read = GroupName + ".CallRecording";
+        public const string Update = Read + ".Update";
+        public const string Manage = Read + ".Manage";
+        public const string Playback = Read + ".Playback";
+        public const string Share = Read + ".Share";
+    }
+
     public static string[] GetAll()
     {
         return ReflectionHelper.GetPublicConstantsRecursively(typeof(ChatAdminPermissions));

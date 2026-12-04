@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Data;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -7,21 +8,18 @@ using IczpNet.Chat.Enums;
 using IczpNet.Chat.MessageSections.Messages;
 using Microsoft.Extensions.Options;
 using Volo.Abp.Domain.Services;
+using Volo.Abp.Uow;
 
 namespace IczpNet.Chat.MessageReports;
 
 public class MessageReportAdminManager(
     IMessageReportManager messageReportManager,
     IOptions<MessageReportOptions> reportOptions,
-    IMessageReportDayRepository messageReportDayRepository,
-    IMessageReportMonthRepository messageReportMonthRepository,
-    IMessageReportHourRepository messageReportHourRepository) : DomainService, IMessageReportAdminManager
+    IMessageReportFactRepository factRepository,
+    IUnitOfWorkManager unitOfWorkManager) : DomainService, IMessageReportAdminManager
 {
     protected IMessageReportManager InnerManager { get; } = messageReportManager;
     protected IOptions<MessageReportOptions> ReportOptions { get; } = reportOptions;
-    protected IMessageReportDayRepository MessageReportDayRepository { get; } = messageReportDayRepository;
-    protected IMessageReportMonthRepository MessageReportMonthRepository { get; } = messageReportMonthRepository;
-    protected IMessageReportHourRepository MessageReportHourRepository { get; } = messageReportHourRepository;
 
     public Task InitializationAsync() => InnerManager.InitializationAsync();
     public Task StatAsync(MessageCacheItem message) => InnerManager.StatAsync(message);
@@ -29,7 +27,7 @@ public class MessageReportAdminManager(
     public Task<bool> FlushMonthAsync() => InnerManager.FlushMonthAsync();
     public Task<bool> FlushDayAsync() => InnerManager.FlushDayAsync();
     public Task<bool> FlushHourAsync() => InnerManager.FlushHourAsync();
-    public Task CompensateAsync() => InnerManager.CompensateAsync();
+    public Task CompensateAsync(CancellationToken cancellationToken = default) => InnerManager.CompensateAsync(cancellationToken);
 
     public virtual MessageReportOptions GetAdminOptions()
     {
@@ -48,12 +46,17 @@ public class MessageReportAdminManager(
         string sorting = null,
         CancellationToken cancellationToken = default)
     {
-        var queryable = await CreateReportQueryableAsync(reportType);
+        using var read = BeginConsistentRead();
+        var queryable = await factRepository.GetTotalsAsync(reportType, ReportOptions.Value.DurableFactsEnabled);
         var query = ApplyReportFilters(queryable, sessionId, messageTypes, dateBucket, startDateBucket, endDateBucket);
 
         var totalCount = await AsyncExecuter.LongCountAsync(query, cancellationToken);
         if (totalCount == 0)
         {
+            if (read != null)
+            {
+                await read.CompleteAsync(cancellationToken);
+            }
             return new MessageReportAdminListResult();
         }
 
@@ -71,6 +74,11 @@ public class MessageReportAdminManager(
                     Count = x.Count
                 }),
             cancellationToken);
+
+        if (read != null)
+        {
+            await read.CompleteAsync(cancellationToken);
+        }
 
         return new MessageReportAdminListResult
         {
@@ -91,7 +99,8 @@ public class MessageReportAdminManager(
         string sorting = null,
         CancellationToken cancellationToken = default)
     {
-        var queryable = await CreateReportQueryableAsync(reportType);
+        using var read = BeginConsistentRead();
+        var queryable = await factRepository.GetTotalsAsync(reportType, ReportOptions.Value.DurableFactsEnabled);
         var filtered = ApplyReportFilters(queryable, sessionId, messageTypes, dateBucket, startDateBucket, endDateBucket);
 
         var summaryQuery = filtered
@@ -106,6 +115,10 @@ public class MessageReportAdminManager(
         var totalCount = await AsyncExecuter.LongCountAsync(summaryQuery, cancellationToken);
         if (totalCount == 0)
         {
+            if (read != null)
+            {
+                await read.CompleteAsync(cancellationToken);
+            }
             return new MessageReportAdminSummaryResult();
         }
 
@@ -120,6 +133,11 @@ public class MessageReportAdminManager(
                 .Take(Math.Clamp(maxResultCount, 1, 200)),
             cancellationToken);
 
+        if (read != null)
+        {
+            await read.CompleteAsync(cancellationToken);
+        }
+
         return new MessageReportAdminSummaryResult
         {
             TotalCount = totalCount,
@@ -127,19 +145,15 @@ public class MessageReportAdminManager(
         };
     }
 
-    private async Task<IQueryable<MessageReportBase>> CreateReportQueryableAsync(MessageReportTypes granularity)
+    private IUnitOfWork BeginConsistentRead()
     {
-        return granularity switch
-        {
-            MessageReportTypes.Day => await MessageReportDayRepository.GetQueryableAsync(),
-            MessageReportTypes.Hour => await MessageReportHourRepository.GetQueryableAsync(),
-            MessageReportTypes.Month => await MessageReportMonthRepository.GetQueryableAsync(),
-            _ => throw new ArgumentOutOfRangeException(nameof(granularity), granularity, "Unsupported report granularity.")
-        };
+        return ReportOptions.Value.DurableFactsEnabled
+            ? unitOfWorkManager.Begin(requiresNew: true, isTransactional: true, isolationLevel: IsolationLevel.Serializable)
+            : null;
     }
 
-    private static IQueryable<MessageReportBase> ApplyReportFilters(
-        IQueryable<MessageReportBase> queryable,
+    private static IQueryable<MessageReportAdminItemModel> ApplyReportFilters(
+        IQueryable<MessageReportAdminItemModel> queryable,
         Guid? sessionId,
         List<MessageTypes> messageTypes,
         long? dateBucket,
@@ -169,7 +183,7 @@ public class MessageReportAdminManager(
         return queryable;
     }
 
-    private static IQueryable<MessageReportBase> ApplyReportSorting(IQueryable<MessageReportBase> queryable, string sorting)
+    private static IQueryable<MessageReportAdminItemModel> ApplyReportSorting(IQueryable<MessageReportAdminItemModel> queryable, string sorting)
     {
         if (string.IsNullOrWhiteSpace(sorting))
         {

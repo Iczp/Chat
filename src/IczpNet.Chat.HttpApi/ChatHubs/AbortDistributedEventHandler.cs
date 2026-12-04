@@ -18,7 +18,7 @@ public class AbortDistributedEventHandler(ICallerContextManager callerContextMan
 
         Logger.LogInformation($"收到踢出事件 {nameof(eventData.ConnectionIdList)}:{connectionIdList}");
 
-        foreach (var connectionId in connectionIdList)
+        foreach (var connectionId in connectionIdList ?? [])
         {
             await CallerContextManager.AbortAsync(connectionId, reason);
         }

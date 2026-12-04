@@ -39,8 +39,10 @@ public partial class ChatDomainSessionUnitToSessionUnitSenderInfoMapper(ChatDoma
 [Mapper(RequiredMappingStrategy = RequiredMappingStrategy.Target)]
 public partial class ChatDomainSessionUnitToSessionUnitCacheItemMapper : MapperBase<SessionUnit, SessionUnitCacheItem>
 {
+    [MapProperty("Setting.CounterVersion", nameof(SessionUnitCacheItem.CounterVersion))]
     public override partial SessionUnitCacheItem Map(SessionUnit source);
 
+    [MapProperty("Setting.CounterVersion", nameof(SessionUnitCacheItem.CounterVersion))]
     public override partial void Map(SessionUnit source, SessionUnitCacheItem destination);
 }
 

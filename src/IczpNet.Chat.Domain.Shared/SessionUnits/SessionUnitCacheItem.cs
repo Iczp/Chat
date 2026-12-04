@@ -6,6 +6,9 @@ namespace IczpNet.Chat.SessionUnits;
 [Serializable]
 public class SessionUnitCacheItem : SessionUnitInfoBase, ISessionUnit
 {
+    [System.Text.Json.Serialization.JsonIgnore]
+    public long? CounterVersion { get; set; }
+
     /// <summary>
     /// BoxId
     /// </summary>

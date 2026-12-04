@@ -13,6 +13,8 @@ public class DeveloperJobArg
     /// </summary>
     public long MessageId { get; set; }
 
+    public System.Guid? DeliveryId { get; set; }
+
     public override string ToString()
     {
         return $"EventType={EventType},MessageId={MessageId}";

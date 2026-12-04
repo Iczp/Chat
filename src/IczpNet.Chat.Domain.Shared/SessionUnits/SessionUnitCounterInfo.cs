@@ -10,6 +10,9 @@ public class SessionUnitCounterInfo
 
     public long? ReadMessageId { get; set; }
 
+    [System.Text.Json.Serialization.JsonIgnore]
+    public long? CounterVersion { get; set; }
+
     public int PublicBadge { get; set; }
 
     public int PrivateBadge { get; set; }

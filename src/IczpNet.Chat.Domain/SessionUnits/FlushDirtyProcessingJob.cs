@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Data;
 using System.Linq;
 using System.Threading.Tasks;
 using Volo.Abp.BackgroundJobs;
@@ -55,27 +56,29 @@ public class FlushDirtyProcessingJob(
         var sw = Stopwatch.StartNew();
 
         var caches = (await SessionUnitCacheManager.GetManyAsync(sessionUnitIds))
-            .Select(x => x.Value)
+            .Where(entry => entry.Value?.Id == entry.Key && entry.Value.LastMessageId.HasValue)
+            .Select(entry => entry.Value)
             .ToList();
-
-        if (caches.Count != sessionUnitIds.Count || caches.Any(x => x == null))
-            throw new InvalidOperationException("Missing dirty cache state. Retaining processing records for recovery.");
+        var missing = sessionUnitIds.Except(caches.Select(cache => cache.Id)).ToList();
 
         Logger.LogInformation(
             "GetManyAsync Count={Count}, Cost={Elapsed}ms",
             caches.Count,
             sw.ElapsedMilliseconds);
 
-        if (caches.Count == 0)
-        {
-            return 0;
-        }
-
         sw.Restart();
 
-        using var uow = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: true);
+        using var uow = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: true,
+            isolationLevel: IsolationLevel.RepeatableRead);
 
-        var affect = await Repository.BatchUpdateAsync(caches);
+        var affect = caches.Count == 0 ? 0 : await Repository.BatchUpdateAsync(caches);
+        if (missing.Count != 0)
+        {
+            var restored = await Repository.RestoreBadgeProjectionsAsync(missing);
+            if (restored != missing.Count)
+                throw new InvalidOperationException("Missing dirty cache state without a recoverable SQL badge baseline.");
+            affect += restored;
+        }
 
         Logger.LogInformation(
             "BatchUpdateAsync Affect={Affect}, Count={Count}, Cost={Elapsed}ms",

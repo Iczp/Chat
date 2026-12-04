@@ -149,6 +149,7 @@ public class SessionUnitManager(
                         DestinationId = x.DestinationId,
                         DestinationObjectType = x.DestinationObjectType,
                         PublicBadge = x.PublicBadge,
+                        CounterVersion = x.Setting.CounterVersion,
                         PrivateBadge = x.PrivateBadge,
                         RemindAllCount = x.RemindAllCount,
                         RemindMeCount = x.RemindMeCount,
@@ -655,28 +656,30 @@ public class SessionUnitManager(
         }
         // 更新Setting
         await SetEntityAsync(entity, x => x.UpdateCounter(counter));
+        counter.CounterVersion = entity.Setting.CounterVersion;
         // 更新记数器
         entity = await Repository.UpdateCountersync(counter);
 
-        // 更新缓存
-        var unit = await SessionUnitCacheManager.UpdateCounterAsync(
-             counter,
-             async (id) =>
-             {
-                 await Task.Yield();
-                 return ObjectMapper.Map<SessionUnit, SessionUnitCacheItem>(entity);
-             });
-
-        //// 删除总记数缓存
-        //await SessionUnitCacheManager.RemoveTotalBadgeAsync(entity.OwnerId);
-
-        //推送同步到客户端
-        await DistributedEventBus.PublishAsync(new SessionUnitChangedDistributedEto()
+        var cachedEntity = ObjectMapper.Map<SessionUnit, SessionUnitCacheItem>(entity);
+        var scopeFactory = LazyServiceProvider.LazyGetRequiredService<IServiceScopeFactory>();
+        async Task UpdateReadProjectionAsync()
         {
-            ReadMessageId = lastMessageId,
-            SessionUnit = unit,
-            Score = FriendScore.Create(unit.Sorting, unit.Ticks),
-        });
+            using var scope = scopeFactory.CreateScope();
+            var cache = scope.ServiceProvider.GetRequiredService<ISessionUnitCacheManager>();
+            var unit = await cache.UpdateCounterAsync(counter, _ => Task.FromResult(cachedEntity));
+            await scope.ServiceProvider.GetRequiredService<IDistributedEventBus>().PublishAsync(
+                new SessionUnitChangedDistributedEto
+                {
+                    ReadMessageId = unit.ReadMessageId ?? lastMessageId,
+                    SessionUnit = unit,
+                    Score = FriendScore.Create(unit.Sorting, unit.Ticks),
+                }, onUnitOfWorkComplete: false);
+        }
+
+        if (UnitOfWorkManager.Current is { } work)
+            work.OnCompleted(UpdateReadProjectionAsync);
+        else
+            await UpdateReadProjectionAsync();
 
         return entity;
     }
@@ -796,23 +799,8 @@ public class SessionUnitManager(
     /// <inheritdoc />
     public virtual async Task<int> GetBadgeByIdAsync(Guid sessionUnitId, bool? isImmersed = null)
     {
-
-        var entity = await SessionUnitReadOnlyRepository.GetAsync(sessionUnitId);
-
-        var setting = entity.Setting;
-
-        var query = (await MessageReadOnlyRepository.GetQueryableAsync())
-        .Where(x => x.SessionId == entity.SessionId)
-        .WhereIf(setting.ReadMessageId.HasValue, x => x.Id > setting.ReadMessageId)
-        .WhereIf(setting.HistoryFristTime.HasValue, x => x.CreationTime >= setting.HistoryFristTime)
-        .WhereIf(setting.HistoryLastTime.HasValue, x => x.CreationTime < setting.HistoryLastTime)
-        .WhereIf(setting.ClearTime.HasValue, x => x.CreationTime > setting.ClearTime)
-        ;
-        return query.Count();
-
-        //return GetBadgeAsync(q =>
-        //    q.Where(x => x.Id == sessionUnitId)
-        //    .WhereIf(isImmersed.HasValue, x => x.Setting.IsImmersed == isImmersed));
+        var counters = await GetCounterAsync(sessionUnitId, isImmersed: isImmersed);
+        return counters.PublicBadge + counters.PrivateBadge;
     }
 
     /// <inheritdoc />
@@ -847,35 +835,10 @@ public class SessionUnitManager(
     }
 
     /// <inheritdoc />
-    public virtual async Task<SessionUnitCounterInfo> GetCounterAsync(Guid sessionUnitId, long minMessageId = 0, bool? isImmersed = null)
-    {
-        var entity = await SessionUnitReadOnlyRepository.GetAsync(sessionUnitId);
-
-        var setting = entity.Setting;
-
-        var readMessageId = minMessageId == 0 ? setting.ReadMessageId : minMessageId;
-
-        var query = (await MessageReadOnlyRepository.GetQueryableAsync())
-        .Where(x => x.SessionId == entity.SessionId)
-        .Where(x => x.Id > readMessageId.GetValueOrDefault())
-        .WhereIf(setting.HistoryFristTime.HasValue, x => x.CreationTime >= setting.HistoryFristTime)
-        .WhereIf(setting.HistoryLastTime.HasValue, x => x.CreationTime < setting.HistoryFristTime)
-        .WhereIf(setting.ClearTime.HasValue, x => x.CreationTime > setting.ClearTime)
-        ;
-
-        var followingIdList = await FollowManager.GetFollowingIdListAsync(sessionUnitId);
-
-        return new SessionUnitCounterInfo()
-        {
-            Id = entity.Id,
-            ReadMessageId = readMessageId,
-            PublicBadge = query.Count(),
-            PrivateBadge = query.Where(x => x.IsPrivate).Count(),
-            FollowingCount = query.Where(x => followingIdList.Contains(x.SenderSessionUnitId.Value)).Count(),
-            RemindAllCount = query.Where(x => x.IsRemindAll && !x.IsRollbacked).Count(),
-            RemindMeCount = query.Where(x => x.MessageReminderList.Any(g => g.SessionUnitId == entity.Id)).Count(),
-        };
-    }
+    public virtual Task<SessionUnitCounterInfo> GetCounterAsync(Guid sessionUnitId, long minMessageId = 0, bool? isImmersed = null) =>
+        LazyServiceProvider.LazyGetRequiredService<IMessageRepository>().GetUnreadCountersAsync(
+            sessionUnitId, minMessageId == 0 ? null : minMessageId, isImmersed: isImmersed,
+            cancellationToken: LazyServiceProvider.LazyGetRequiredService<Volo.Abp.Threading.ICancellationTokenProvider>().Token);
 
     /// <inheritdoc />
     public virtual async Task<Dictionary<Guid, SessionUnitStatModel>> GetStatsAsync(List<Guid> sessionUnitIdList, long minMessageId = 0, bool? isImmersed = null)
@@ -1146,6 +1109,7 @@ public class SessionUnitManager(
             //IsEnabled = x.Setting.IsEnabled,
             //ReadedMessageId = x.Setting.ReadedMessageId,
             PublicBadge = x.PublicBadge,
+            CounterVersion = x.Setting.CounterVersion,
             PrivateBadge = x.PrivateBadge,
             RemindAllCount = x.RemindAllCount,
             RemindMeCount = x.RemindMeCount,

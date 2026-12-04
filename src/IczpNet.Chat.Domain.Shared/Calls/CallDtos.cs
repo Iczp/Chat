@@ -14,6 +14,8 @@ public class CallContentInfo
     public int EndReason { get; set; }
     public int DurationSeconds { get; set; }
     public Guid InitiatorUnitId { get; set; }
+    public string InitiatorName { get; set; }
+    public long? ConnectedAt { get; set; }
     public List<Guid> ParticipantUnitIds { get; set; } = [];
     public int MaxParticipants { get; set; }
     public bool HadScreenShare { get; set; }
@@ -42,6 +44,10 @@ public class CallSignalPayload
     public int DurationSeconds { get; set; }
     public long? ExpireAt { get; set; }
     public long Timestamp { get; set; }
+    public Guid? RecordingId { get; set; }
+    public int? RecordingStatus { get; set; }
+    public string RecordingStateVersion { get; set; }
+    public string RecordingTrigger { get; set; }
 }
 
 [Serializable]
@@ -114,6 +120,8 @@ public class CallJoinResultDto
     public string Token { get; set; }
     public string IceTransportPolicy { get; set; }
     public long? ExpireAt { get; set; }
+    public string RecordingNoticeVersion { get; set; }
+    public string RecordingTrigger { get; set; }
 }
 
 public class CallHeartbeatResultDto
@@ -122,6 +130,9 @@ public class CallHeartbeatResultDto
     public string StateVersion { get; set; }
     public int RoomEpoch { get; set; }
     public int State { get; set; }
+    public int? RecordingStatus { get; set; }
+    public string RecordingStateVersion { get; set; }
+    public string RecordingTrigger { get; set; }
 }
 
 public class ActiveCallSnapshotDto

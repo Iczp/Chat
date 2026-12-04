@@ -17,6 +17,10 @@ public interface IMessageChangeRepository : IRepository<MessageChange, long>
         CancellationToken cancellationToken = default);
     Task<List<Guid>> GetRollbackRecipientsAsync(Guid sessionId, long messageId, List<Guid> candidateUnitIds,
         CancellationToken cancellationToken = default);
+    Task<List<Guid>> GetVisibleRecipientsAsync(Guid sessionId, long messageId, List<Guid> candidateUnitIds,
+        CancellationToken cancellationToken = default);
+    Task<List<Guid>> GetActiveRecipientsAsync(Guid sessionId, List<Guid> candidateUnitIds,
+        CancellationToken cancellationToken = default);
     Task<List<MessageChangeUnitScope>> GetScopesAsync(long ownerId, List<Guid> sessionUnitIds,
         CancellationToken cancellationToken = default);
     Task<List<MessageChangeItemState>> ReadItemsAsync(MessageChangeUnitScope scope,

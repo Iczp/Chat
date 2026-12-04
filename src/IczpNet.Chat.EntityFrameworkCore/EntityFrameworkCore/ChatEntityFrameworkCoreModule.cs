@@ -1,5 +1,7 @@
 using IczpNet.AbpCommons.EntityFrameworkCore;
 using IczpNet.Chat.MessageSections.Messages;
+using IczpNet.Chat.MessageReports;
+using Microsoft.Extensions.Configuration;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Volo.Abp;
@@ -7,6 +9,8 @@ using Volo.Abp.EntityFrameworkCore;
 using Volo.Abp.Modularity;
 using Volo.Abp.Identity.EntityFrameworkCore;
 using Volo.Abp.Domain.Entities.Events;
+using Volo.Abp.EntityFrameworkCore.DistributedEvents;
+using Volo.Abp.EventBus.Distributed;
 
 namespace IczpNet.Chat.EntityFrameworkCore;
 
@@ -18,6 +22,8 @@ namespace IczpNet.Chat.EntityFrameworkCore;
 [DependsOn(typeof(AbpIdentityEntityFrameworkCoreModule))]
 public class ChatEntityFrameworkCoreModule : AbpModule
 {
+    public const string MessageOutboxName = "ChatMessages";
+
     public override void PreConfigureServices(ServiceConfigurationContext context)
     {
         base.PreConfigureServices(context);
@@ -26,6 +32,32 @@ public class ChatEntityFrameworkCoreModule : AbpModule
 
     public override void ConfigureServices(ServiceConfigurationContext context)
     {
+        var configuration = context.Services.GetConfiguration();
+        var durableReports = configuration.GetValue<bool>("MessageReport:DurableFactsEnabled");
+        var durableAi = configuration.GetValue<bool>("AiRunDispatcher:DurableDispatchEnabled");
+        var durableRealtime = configuration.GetValue<bool>("MessageOptions:DurableRealtimeDispatchEnabled");
+        var durableCallCenter = configuration.GetValue<bool>("MessageOptions:DurableCallCenterDispatchEnabled");
+        var durableDeveloper = configuration.GetValue<bool>("MessageOptions:DurableDeveloperDispatchEnabled");
+        if (durableReports || durableAi || durableRealtime || durableCallCenter || durableDeveloper)
+        {
+            if (!string.Equals(configuration["EventBus:Provider"], "RabbitMQ", System.StringComparison.OrdinalIgnoreCase))
+            {
+                throw new System.InvalidOperationException("Durable message stages require the configured RabbitMQ event bus.");
+            }
+
+            Configure<AbpDistributedEventBusOptions>(options => options.Outboxes.Configure(MessageOutboxName, outbox =>
+            {
+                outbox.UseDbContext<ChatDbContext>();
+                outbox.Selector = type => type == typeof(MessageSentEto) ||
+                    (durableReports && type == typeof(MessageReportRequestedEto)) ||
+                    (durableAi && type == typeof(MessageAiRequestedEto)) ||
+                    (durableRealtime && type == typeof(MessageRealtimeRequestedEto)) ||
+                    (durableCallCenter && type == typeof(MessageCallCenterRequestedEto)) ||
+                    (durableDeveloper && type == typeof(MessageDeveloperRequestedEto));
+                outbox.IsSendingEnabled = false;
+            }));
+        }
+
         Configure<AbpEntityChangeOptions>(options =>
         {
             // 附件授权等关联变化不代表消息内容更新。实际消息更新由 Message 自身字段

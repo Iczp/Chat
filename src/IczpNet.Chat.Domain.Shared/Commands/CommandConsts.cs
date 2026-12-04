@@ -95,6 +95,7 @@ public class CommandConsts
     public const string CallHandledElsewhere = "call.handled@rtc";
     public const string CallRoomUpdated = "call.room_updated@rtc";
     public const string CallRoomRotated = "call.room_rotated@rtc";
+    public const string CallRecordingChanged = "call.recording_changed@rtc";
     public const string CallEnded = "call.ended@rtc";
 
 }

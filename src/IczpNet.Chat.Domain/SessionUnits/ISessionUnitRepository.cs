@@ -28,6 +28,8 @@ public interface ISessionUnitRepository : IRepository<SessionUnit, Guid>
 
     Task<int> BatchUpdateAsync(List<SessionUnitCacheItem> items);
 
+    Task<int> RestoreBadgeProjectionsAsync(List<Guid> unitIds);
+
     /// <summary>
     /// 更新记数器
     /// </summary>

@@ -9,6 +9,7 @@ using System.Data;
 using System.Diagnostics;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Volo.Abp.DistributedLocking;
 
@@ -32,6 +33,11 @@ public class MessageReportManager(
     protected string Prefix => $"{Options.Value.KeyPrefix}MessageReports:";
 
     private readonly TimeSpan? _cacheExpire = TimeSpan.FromDays(7);
+    private const int FactFlushBatchSize = 512;
+    private const int FactFlushBatchLimit = 4;
+
+    private IMessageReportFactRepository FactRepository =>
+        LazyServiceProvider.LazyGetRequiredService<IMessageReportFactRepository>();
 
     protected virtual async Task StatByDbAsync(Message message)
     {
@@ -63,6 +69,12 @@ public class MessageReportManager(
     {
         // Validate and resolve the platform calendar before handling messages.
         await DateBucket.GetBusinessTimeAsync(Clock.Now);
+
+        if (ReportOptions.Value.DurableFactsEnabled)
+        {
+            await CompensateAsync();
+            return;
+        }
 
         //创建Sql数据结构
         await MessageReportDayRepository.EnsureMessageReportMergeTypeAsync();
@@ -100,6 +112,11 @@ public class MessageReportManager(
     public async Task<bool> FlushAsync(MessageReportTypes reportType, long? dateBucketInput = null)
     {
         var dateBucket = dateBucketInput ?? await BuildDateBucketAsync(reportType);
+
+        if (ReportOptions.Value.DurableFactsEnabled)
+        {
+            return await FactRepository.ApplyPendingAsync(FactFlushBatchSize, reportType, dateBucket) > 0;
+        }
 
         var sourceKey = BuildKey(reportType, dateBucket);
 
@@ -243,8 +260,20 @@ public class MessageReportManager(
     /// 在启动时补全
     /// </summary>
     /// <returns></returns>
-    public async Task CompensateAsync()
+    public async Task CompensateAsync(CancellationToken cancellationToken = default)
     {
+        if (ReportOptions.Value.DurableFactsEnabled)
+        {
+            for (var batchIndex = 0; batchIndex < FactFlushBatchLimit; batchIndex++)
+            {
+                if (await FactRepository.ApplyPendingAsync(FactFlushBatchSize, cancellationToken: cancellationToken) < FactFlushBatchSize)
+                {
+                    break;
+                }
+            }
+            return;
+        }
+
         Logger.LogInformation("CompensateAsync");
 
         var now = await DateBucket.GetBusinessTimeAsync(Clock.Now);
@@ -279,6 +308,7 @@ public class MessageReportManager(
         await Task.WhenAll(pending.Select(x => x.exists));
         foreach (var item in pending.Where(x => x.exists.Result))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             await FlushAsync(item.bucket.Type, item.bucket.Bucket);
         }
     }

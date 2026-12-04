@@ -1,5 +1,7 @@
 ﻿using IczpNet.Chat.ChatObjects;
 using IczpNet.Chat.SessionUnits;
+using IczpNet.Chat.Enums;
+using System.Linq;
 using Microsoft.Extensions.Logging;
 using System.Threading.Tasks;
 using Volo.Abp.DependencyInjection;
@@ -50,21 +52,30 @@ public class SeedDataByUserCreatedDistributedEventHandler(
     {
         var userInfo = eventData.Entity;
 
-        Logger.LogInformation($"{nameof(SeedDataByUserCreatedDistributedEventHandler)} eventData: {JsonSerializer.Serialize(eventData.Entity)}");
+        using var tenant = CurrentTenant.Change(userInfo.TenantId);
 
-        await using var handle = await AbpDistributedLock.TryAcquireAsync(nameof(SeedDataByUserCreatedDistributedEventHandler));
+        await using var handle = await AbpDistributedLock.TryAcquireAsync(
+            nameof(SeedDataByUserCreatedDistributedEventHandler), System.TimeSpan.FromSeconds(5));
 
         if (handle == null)
         {
-            return;
+            throw new System.InvalidOperationException("Chat user initialization lock is busy.");
         }
 
         // 分布式事件要开启工作单元
-        using var uow = UnitOfWorkManager.Begin();
+        using var uow = UnitOfWorkManager.Begin(isTransactional: true);
 
         //...
         //create chat object
-       var userChatObject =  await ChatObjectManager.GenerateByUserAsync(userInfo);
+        var userChatObject = (await ChatObjectManager.GetListByUserIdAsync(userInfo.Id))
+            .Where(chatObject => chatObject.ObjectType == ChatObjectTypeEnums.Personal)
+            .OrderByDescending(chatObject => chatObject.IsDefault)
+            .ThenBy(chatObject => chatObject.Id)
+            .FirstOrDefault() ?? await ChatObjectManager.GenerateByUserAsync(userInfo);
+        if (userChatObject.AppUserId != userInfo.Id)
+        {
+            throw new System.InvalidOperationException("The chat identity is already assigned to another account.");
+        }
 
         //create session unit
         await SessionUnitManager.GenerateDefaultSessionByChatObjectAsync(userChatObject);

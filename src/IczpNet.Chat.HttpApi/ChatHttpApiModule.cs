@@ -34,6 +34,9 @@ public class ChatHttpApiModule : AbpModule
     {
         Configure<Volo.Abp.AspNetCore.ExceptionHandling.AbpExceptionHttpStatusCodeOptions>(options =>
         {
+            options.Map(Calls.CallErrorCodes.AlreadyBusy, System.Net.HttpStatusCode.Conflict);
+            options.Map(Calls.CallErrorCodes.CallEnded, System.Net.HttpStatusCode.Gone);
+            options.Map(Calls.CallErrorCodes.AlreadyHandled, System.Net.HttpStatusCode.Conflict);
             options.Map(ChatErrorCodes.TemplateMessages.TemplateNotFound, System.Net.HttpStatusCode.NotFound);
             options.Map(ChatErrorCodes.TemplateMessages.TemplateForbidden, System.Net.HttpStatusCode.Forbidden);
             foreach (var code in new[] { ChatErrorCodes.TemplateMessages.TemplateDisabled,

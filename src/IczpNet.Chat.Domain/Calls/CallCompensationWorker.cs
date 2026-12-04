@@ -2,6 +2,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using System;
 using System.Linq;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using Volo.Abp.BackgroundWorkers;
 using Volo.Abp.Domain.Repositories;
@@ -30,6 +31,9 @@ public class CallCompensationWorker : AsyncPeriodicBackgroundWorkerBase
 
         var utcNow = DateTime.UtcNow;
 
+        // 0. 自动清理超时僵尸占线记录
+        await callManager.CleanupStaleBusyAsync(workerContext.CancellationToken);
+
         // 1. 关房重试 (ActionState == Closing)
         var closingRooms = await lifecycleRepo.GetListAsync(x => x.ActionState == 3 && (x.NextRetryAt == null || x.NextRetryAt <= utcNow));
         foreach (var lc in closingRooms.Take(20))
@@ -53,17 +57,49 @@ public class CallCompensationWorker : AsyncPeriodicBackgroundWorkerBase
         var activeCalls = await callRecordRepo.GetListAsync(x => x.State != Enums.CallSessionState.Ended && x.NextCheckAt != null && x.NextCheckAt <= utcNow);
         foreach (var call in activeCalls.Take(20))
         {
-            var lkParticipants = await liveKitClient.ListParticipantsAsync(call.RoomName);
             var participants = await participantRepo.GetListAsync(x => x.CallId == call.Id && x.IsActiveBusy);
+            if (call.CallMode == Enums.CallMode.Direct && call.State == Enums.CallSessionState.Ringing
+                && participants.Any(p => p.Status == Enums.CallParticipantStatus.Invited && p.RingExpireAt <= utcNow))
+            {
+                await callManager.SettleCallEndedInTransactionAsync(call.Id, Enums.CallEndReason.Timeout);
+                continue;
+            }
+
+            if (call.CallMode == Enums.CallMode.Group)
+            {
+                var expiredInvites = participants.Where(
+                    p => p.Status == Enums.CallParticipantStatus.Invited && p.RingExpireAt <= utcNow).ToList();
+                foreach (var p in expiredInvites)
+                    await callManager.ExpireGroupInvitationAsync(call.Id, p.Id, utcNow);
+                if (expiredInvites.Count > 0) continue;
+            }
+
+            List<LiveKitParticipantInfo> lkParticipants;
+            try
+            {
+                lkParticipants = await liveKitClient.ListParticipantsAsync(call.RoomName);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning(ex, "Unable to verify LiveKit participants for CallId={CallId}", call.Id);
+                continue;
+            }
 
             foreach (var p in participants)
             {
+                if (call.CallMode == Enums.CallMode.Direct && p.Status == Enums.CallParticipantStatus.Connected
+                    && !lkParticipants.Any(lp => lp.Identity == $"{p.OwnerId}:{p.DeviceId}"))
+                {
+                    await callManager.MarkParticipantMissingAsync(call.Id, call.RoomEpoch, p.Id, utcNow);
+                    continue;
+                }
+
                 if (p.Status is Enums.CallParticipantStatus.Accepted or Enums.CallParticipantStatus.Connecting or Enums.CallParticipantStatus.Reconnecting)
                 {
                     var matched = lkParticipants.FirstOrDefault(lp =>
                         !string.IsNullOrWhiteSpace(p.DeviceId)
                         && lp.Identity == $"{p.OwnerId}:{p.DeviceId}"
-                        && lp.State == 2); // 2 = ACTIVE（严格排除 JOINING=0 / JOINED=1）
+                        && lp.State == LiveKitParticipantState.Active); // 2 = ACTIVE（严格排除 JOINING=0 / JOINED=1）
 
                     if (matched != null)
                     {
@@ -74,8 +110,11 @@ public class CallCompensationWorker : AsyncPeriodicBackgroundWorkerBase
                 }
 
                 if ((p.Status == Enums.CallParticipantStatus.Invited && p.RingExpireAt <= utcNow)
-                    || (p.Status is Enums.CallParticipantStatus.Accepted or Enums.CallParticipantStatus.Connecting && p.ConnectExpireAt <= utcNow)
-                    || (p.Status == Enums.CallParticipantStatus.Reconnecting && p.DisconnectDeadlineAt <= utcNow))
+                    || (call.State != Enums.CallSessionState.Ringing
+                        && p.Status is (Enums.CallParticipantStatus.Accepted or Enums.CallParticipantStatus.Connecting)
+                        && p.ConnectExpireAt <= utcNow)
+                    || (p.Status == Enums.CallParticipantStatus.Reconnecting && p.DisconnectDeadlineAt <= utcNow
+                        && !lkParticipants.Any(lp => lp.Identity == $"{p.OwnerId}:{p.DeviceId}")))
                 {
                     if (call.CallMode == Enums.CallMode.Direct)
                     {
@@ -114,6 +153,8 @@ public class CallCompensationWorker : AsyncPeriodicBackgroundWorkerBase
                         var senderUnit = await sessionUnitManager.GetCacheAsync(call.InitiatorUnitId);
                         if (senderUnit == null) continue;
 
+                        var origin = await participantRepo.FindAsync(
+                            x => x.CallId == call.Id && x.SessionUnitId == call.InitiatorUnitId);
                         var contentObj = new CallContentInfo
                         {
                             CallId = call.Id.ToString("D"),
@@ -121,17 +162,22 @@ public class CallCompensationWorker : AsyncPeriodicBackgroundWorkerBase
                             MediaType = (int)call.MediaType,
                             EndReason = (int)(call.EndReason ?? Enums.CallEndReason.Normal),
                             DurationSeconds = call.DurationSeconds,
+                            InitiatorUnitId = call.InitiatorUnitId,
+                            InitiatorName = senderUnit.OwnerName,
+                            StartedAt = origin?.AcceptedAt is DateTime startedAt
+                                ? new DateTimeOffset(DateTime.SpecifyKind(startedAt, DateTimeKind.Utc)).ToUnixTimeMilliseconds()
+                                : 0,
+                            ConnectedAt = call.ConnectedAt.HasValue
+                                ? new DateTimeOffset(DateTime.SpecifyKind(call.ConnectedAt.Value, DateTimeKind.Utc)).ToUnixTimeMilliseconds()
+                                : null,
+                            EndedAt = call.EndedAt.HasValue
+                                ? new DateTimeOffset(DateTime.SpecifyKind(call.EndedAt.Value, DateTimeKind.Utc)).ToUnixTimeMilliseconds()
+                                : 0,
+                            MaxParticipants = call.MaxParticipants,
                             HadScreenShare = call.HadScreenShare
                         };
-                        var jsonContent = System.Text.Json.JsonSerializer.Serialize(contentObj);
-                        var msg = await messageManager.CreateMessageAsync(
-                            senderUnit,
-                            m =>
-                            {
-                                m.SetContentJson(jsonContent);
-                                return Task.FromResult<IczpNet.Chat.MessageSections.IContentEntity>(null!);
-                            },
-                            clientMessageId: call.SummaryClientMessageId);
+                        var msg = await messageManager.CreateCallSummaryAsync(senderUnit, contentObj,
+                            call.SummaryClientMessageId);
                         summaryMessageId = msg.Id;
                     }
 

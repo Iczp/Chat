@@ -85,6 +85,10 @@ public interface IChatDbContext : IEfCoreDbContext
     DbSet<IczpNet.Chat.Calls.CallRoomLifecycle> CallRoomLifecycle { get; }
     DbSet<IczpNet.Chat.Calls.CallIdempotencyRecord> CallIdempotencyRecord { get; }
     DbSet<IczpNet.Chat.Calls.CallWebhookEvent> CallWebhookEvent { get; }
+    DbSet<IczpNet.Chat.Calls.CallRecording> CallRecording { get; }
+    DbSet<IczpNet.Chat.Calls.CallRecordingConsent> CallRecordingConsent { get; }
+    DbSet<IczpNet.Chat.Calls.CallRecordingPlaybackGrant> CallRecordingPlaybackGrant { get; }
+    DbSet<IczpNet.Chat.Calls.CallRecordingShare> CallRecordingShare { get; }
 
 
     DbSet<ChatObject> ChatObject { get; }

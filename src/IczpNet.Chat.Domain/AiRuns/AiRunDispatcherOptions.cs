@@ -7,6 +7,8 @@ public class AiRunDispatcherOptions
     /// </summary>
     public bool Enabled { get; set; } = true;
 
+    public bool DurableDispatchEnabled { get; set; }
+
     /// <summary>
     /// 轮询间隔（毫秒）
     /// </summary>

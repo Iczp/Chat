@@ -66,14 +66,18 @@ using IczpNet.Chat.Words;
 using Microsoft.EntityFrameworkCore;
 using Volo.Abp.Data;
 using Volo.Abp.EntityFrameworkCore;
+using Volo.Abp.EntityFrameworkCore.DistributedEvents;
 using Volo.Abp.Identity.EntityFrameworkCore;
 using IczpNet.Chat.AiRuns;
 
 namespace IczpNet.Chat.EntityFrameworkCore;
 
 [ConnectionStringName(ChatDbProperties.ConnectionStringName)]
-public class ChatDbContext(DbContextOptions<ChatDbContext> options) : AbpDbContext<ChatDbContext>(options), IChatDbContext
+public class ChatDbContext(DbContextOptions<ChatDbContext> options) : AbpDbContext<ChatDbContext>(options), IChatDbContext, IHasEventOutbox, IHasEventInbox
 {
+    public DbSet<OutgoingEventRecord> OutgoingEvents { get; set; }
+    public DbSet<IncomingEventRecord> IncomingEvents { get; set; }
+
     /* Add DbSet for each Aggregate Root here. Example:
      * public DbSet<Question> Questions { get; set; }
      */
@@ -89,6 +93,10 @@ public class ChatDbContext(DbContextOptions<ChatDbContext> options) : AbpDbConte
     public DbSet<IczpNet.Chat.Calls.CallRoomLifecycle> CallRoomLifecycle { get; set; }
     public DbSet<IczpNet.Chat.Calls.CallIdempotencyRecord> CallIdempotencyRecord { get; set; }
     public DbSet<IczpNet.Chat.Calls.CallWebhookEvent> CallWebhookEvent { get; set; }
+    public DbSet<IczpNet.Chat.Calls.CallRecording> CallRecording { get; set; }
+    public DbSet<IczpNet.Chat.Calls.CallRecordingConsent> CallRecordingConsent { get; set; }
+    public DbSet<IczpNet.Chat.Calls.CallRecordingPlaybackGrant> CallRecordingPlaybackGrant { get; set; }
+    public DbSet<IczpNet.Chat.Calls.CallRecordingShare> CallRecordingShare { get; set; }
 
     public DbSet<ChatObject> ChatObject { get; set; }
     public DbSet<ChatObjectCategory> ChatObjectCategory { get; set; }
@@ -188,6 +196,7 @@ public class ChatDbContext(DbContextOptions<ChatDbContext> options) : AbpDbConte
     public DbSet<MessageReportDay> MessageReportDay { get; set; }
     public DbSet<MessageReportMonth> MessageReportMonth { get; set; }
     public DbSet<MessageReportHour> MessageReportHour { get; set; }
+    public DbSet<MessageReportFact> MessageReportFacts { get; set; }
 
     public DbSet<Wallet> Wallet { get; set; }
 

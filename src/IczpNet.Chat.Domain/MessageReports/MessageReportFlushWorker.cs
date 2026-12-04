@@ -1,6 +1,7 @@
 ﻿using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using System;
 using System.Diagnostics;
 using System.Threading.Tasks;
 using Volo.Abp.BackgroundWorkers;
@@ -17,19 +18,26 @@ public class MessageReportFlushWorker : AsyncPeriodicBackgroundWorkerBase
         IServiceScopeFactory serviceScopeFactory,
         IOptions<MessageReportOptions> options) : base(timer, serviceScopeFactory)
     {
-        Timer.Period = options.Value.FlushToDbTimerPeriodSeconds * 1000; //60 seconds
+        Timer.Period = options.Value.DurableFactsEnabled
+            ? Math.Clamp(options.Value.DurableFactsFlushPeriodSeconds, 1, 60) * 1000
+            : options.Value.FlushToDbTimerPeriodSeconds * 1000;
+        DurableFactsEnabled = options.Value.DurableFactsEnabled;
         MessageReportManager = messageReportManager;
     }
 
     public IMessageReportManager MessageReportManager { get; }
+    private bool DurableFactsEnabled { get; }
 
     [UnitOfWork]
     protected override async Task DoWorkAsync(PeriodicBackgroundWorkerContext workerContext)
     {
         var stopwatch = Stopwatch.StartNew();
 
-        await MessageReportManager.CompensateAsync();
+        await MessageReportManager.CompensateAsync(workerContext.CancellationToken);
 
-        Logger.LogInformation("{handler} Flush Elapsed:{elapsed}ms", nameof(MessageReportFlushWorker), stopwatch.ElapsedMilliseconds);
+        if (!DurableFactsEnabled)
+        {
+            Logger.LogInformation("{handler} Flush Elapsed:{elapsed}ms", nameof(MessageReportFlushWorker), stopwatch.ElapsedMilliseconds);
+        }
     }
 }

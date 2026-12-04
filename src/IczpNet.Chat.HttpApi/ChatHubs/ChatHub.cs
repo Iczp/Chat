@@ -16,6 +16,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Volo.Abp.EventBus.Distributed;
+using Volo.Abp.EventBus.Local;
 using Volo.Abp.ObjectMapping;
 
 
@@ -48,6 +49,7 @@ public class ChatHub(
     public IDistributedEventBus DistributedEventBus { get; } = distributedEventBus;
     public ICallerContextManager HubCallerContextManager { get; } = hubCallerContextManager;
     public IConnectionPoolManager ConnectionPoolManager { get; } = connectionPoolManager;
+    protected ILocalEventBus LocalEventBus => LazyServiceProvider.LazyGetRequiredService<ILocalEventBus>();
 
 
     protected override async Task<ConnectedEto> BuildInfoAsync()
@@ -95,6 +97,7 @@ public class ChatHub(
             });
 
             // 发布事件
+            await LocalEventBus.PublishAsync(connectedEto, onUnitOfWorkComplete: false);
             await DistributedEventBus.PublishAsync(connectedEto, onUnitOfWorkComplete: false);
         }
         catch (TaskCanceledException ex)
@@ -138,13 +141,16 @@ public class ChatHub(
                 ? ObjectMapper.Map<ConnectionPoolCacheItem, DisconnectedEto>(connection)
                 : new DisconnectedEto(connectionId);
 
-            // 发布事件(先发布事件，再删除)
-            await DistributedEventBus.PublishAsync(disconnectedEto, onUnitOfWorkComplete: false);
-
-            // 删除连接
-            await ConnectionPoolManager.DisconnectedAsync(connectionId, cancellationToken);
-
-            await OnlineManager.DisconnectedAsync(connectionId);
+            try
+            {
+                await DistributedEventBus.PublishAsync(disconnectedEto, onUnitOfWorkComplete: false);
+            }
+            finally
+            {
+                await ConnectionPoolManager.DisconnectedAsync(connectionId, cancellationToken);
+                await OnlineManager.DisconnectedAsync(connectionId);
+                await LocalEventBus.PublishAsync(disconnectedEto, onUnitOfWorkComplete: false);
+            }
         }
         catch (TaskCanceledException ex)
         {

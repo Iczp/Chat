@@ -6,6 +6,12 @@ public static class ChatSettings
 {
     public const string GroupName = nameof(ChatSettings);
 
+    public const string CallRecordingEnabled = $"{GroupName}:{nameof(CallRecordingEnabled)}";
+    public const string CallRecordingMode = $"{GroupName}:{nameof(CallRecordingMode)}";
+    public const string CallRecordingTrigger = $"{GroupName}:{nameof(CallRecordingTrigger)}";
+    public const string CallRecordingMaxDurationSeconds = $"{GroupName}:{nameof(CallRecordingMaxDurationSeconds)}";
+    public const string CallRecordingRetentionDays = $"{GroupName}:{nameof(CallRecordingRetentionDays)}";
+
     /* Add constants for setting names. Example:
      * public const string MySettingName = GroupName + ".MySettingName";
      */

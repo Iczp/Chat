@@ -48,6 +48,8 @@ public abstract class MessageReportBase : BaseEntity<Guid>
     [Comment("数量")]
     public virtual long Count { get; set; }
 
+    public virtual long AppliedThroughBatchId { get; set; }
+
     protected MessageReportBase() { }
 
     public MessageReportBase(Guid id) : base(id) { }

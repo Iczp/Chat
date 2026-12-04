@@ -17,5 +17,8 @@ public class MessageReportOptions : IConventionOptions
     /// 秒
     /// </summary>
     public int FlushToDbTimerPeriodSeconds { get; set; } = 60 * 5;
-   
+
+    public bool DurableFactsEnabled { get; set; }
+
+    public int DurableFactsFlushPeriodSeconds { get; set; } = 1;
 }

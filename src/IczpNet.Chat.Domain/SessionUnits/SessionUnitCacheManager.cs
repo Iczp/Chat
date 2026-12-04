@@ -1732,6 +1732,8 @@ return 1";
         unit.RemindAllCount = counter.RemindAllCount;
         unit.RemindMeCount = counter.RemindMeCount;
         unit.FollowingCount = counter.FollowingCount;
+        unit.CounterVersion = counter.CounterVersion ?? unit.CounterVersion;
+        unit.ReadMessageId = counter.ReadMessageId ?? unit.ReadMessageId;
 
         SetUnit(batch, unit, refreshExpire: true);
 
@@ -1749,6 +1751,7 @@ return 1";
     public async Task<SessionUnitCacheItem> UpdateCounterAsync(SessionUnitCounterInfo counter, Func<Guid, Task<SessionUnitCacheItem>> fetchTask)
     {
         var unit = await GetAsync(counter.Id);
+        if (unit?.CounterVersion > counter.CounterVersion) return unit;
 
         var batch = Database.CreateBatch();
 

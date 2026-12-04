@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Options;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -33,7 +34,7 @@ public class LiveKitHttpClient(
     public async Task DeleteRoomAsync(string roomName, CancellationToken cancellationToken = default)
     {
         var payload = new { room = roomName };
-        using var resp = await PostTwirpAsync("DeleteRoom", payload, new { roomAdmin = true, room = roomName }, cancellationToken);
+        using var resp = await PostTwirpAsync("DeleteRoom", payload, new { roomCreate = true }, cancellationToken);
         if (resp.StatusCode == HttpStatusCode.NotFound) return;
         resp.EnsureSuccessStatusCode();
     }
@@ -71,7 +72,76 @@ public class LiveKitHttpClient(
         return [];
     }
 
-    public string GenerateParticipantToken(string roomName, string identity, string metadataJson, int ttlSeconds = CallConsts.DefaultTokenTtlSeconds)
+    public async Task<LiveKitEgressInfo> StartEgressAsync(string roomName, CallRecordingMode mode, string objectKey, CancellationToken cancellationToken = default)
+    {
+        var template = mode == CallRecordingMode.AudioOnly ? new { audioOnly = true, layout = "" }
+            : new { audioOnly = false, layout = "grid" };
+        var payload = new
+        {
+            roomName,
+            template,
+            outputs = new[] { new { file = new { filepath = objectKey, fileType = mode == CallRecordingMode.AudioOnly ? 3 : 1, disableManifest = true } } }
+        };
+        using var response = await PostTwirpAsync("StartEgress", payload, new { roomRecord = true }, cancellationToken, "Egress");
+        var code = await ReadRejectionCodeAsync(response, cancellationToken);
+        if (code != null)
+            throw new LiveKitEgressStartRejectedException(code);
+        response.EnsureSuccessStatusCode();
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+        return LiveKitEgressInfo.Read(document.RootElement);
+    }
+
+    public async Task<LiveKitEgressInfo> StopEgressAsync(string egressId, CancellationToken cancellationToken = default)
+    {
+        using var response = await PostTwirpAsync("StopEgress", new { egressId }, new { roomRecord = true }, cancellationToken, "Egress");
+        response.EnsureSuccessStatusCode();
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+        return LiveKitEgressInfo.Read(document.RootElement);
+    }
+
+    public async Task<List<LiveKitEgressInfo>> ListEgressAsync(string roomName, string egressId, CancellationToken cancellationToken = default)
+    {
+        using var response = await PostTwirpAsync("ListEgress", new { roomName = roomName ?? "", egressId = egressId ?? "" },
+            new { roomRecord = true }, cancellationToken, "Egress");
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            return [];
+        response.EnsureSuccessStatusCode();
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+        return document.RootElement.TryGetProperty("items", out var items)
+            ? items.EnumerateArray().Select(LiveKitEgressInfo.Read).ToList() : [];
+    }
+
+    public async Task SetParticipantCanPublishAsync(string roomName, string identity, bool canPublish, CancellationToken cancellationToken = default)
+    {
+        var permission = new { canPublish, canSubscribe = true, canPublishData = true };
+        using var response = await PostTwirpAsync("UpdateParticipant", new { room = roomName, identity, permission },
+            new { roomAdmin = true, room = roomName }, cancellationToken);
+        if (response.StatusCode != HttpStatusCode.NotFound)
+            response.EnsureSuccessStatusCode();
+    }
+
+    private static async Task<string> ReadRejectionCodeAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        if ((int)response.StatusCode is < 400 or >= 500)
+            return null;
+        try
+        {
+            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+            if (document.RootElement.TryGetProperty("code", out var code))
+            {
+                var value = code.GetString();
+                return value is "invalid_argument" or "not_found" or "unauthenticated" or "permission_denied" or "resource_exhausted"
+                    ? value : null;
+            }
+        }
+        catch (JsonException)
+        {
+            // A proxy's response cannot confirm whether the upstream accepted the request.
+        }
+        return null;
+    }
+
+    public string GenerateParticipantToken(string roomName, string identity, string metadataJson, int ttlSeconds = CallConsts.DefaultTokenTtlSeconds, bool canPublish = true)
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var claims = new Dictionary<string, object>
@@ -85,7 +155,7 @@ public class LiveKitHttpClient(
             {
                 roomJoin = true,
                 room = roomName,
-                canPublish = true,
+                canPublish,
                 canSubscribe = true,
                 canPublishData = true,
             }
@@ -129,7 +199,7 @@ public class LiveKitHttpClient(
         return false;
     }
 
-    private async Task<HttpResponseMessage> PostTwirpAsync(string method, object body, object videoGrant, CancellationToken cancellationToken)
+    private async Task<HttpResponseMessage> PostTwirpAsync(string method, object body, object videoGrant, CancellationToken cancellationToken, string service = "RoomService")
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var adminJwt = SignJwt(new Dictionary<string, object>
@@ -140,8 +210,8 @@ public class LiveKitHttpClient(
             ["video"] = videoGrant
         });
         var baseUrl = Options.InternalUrl.TrimEnd('/');
-        var client = httpClientFactory.CreateClient(nameof(LiveKitHttpClient));
-        var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/twirp/livekit.RoomService/{method}")
+        using var client = httpClientFactory.CreateClient(nameof(LiveKitHttpClient));
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/twirp/livekit.{service}/{method}")
         {
             Content = new StringContent(JsonSerializer.Serialize(body, JsonOptions), Encoding.UTF8, "application/json")
         };

@@ -117,7 +117,10 @@ public class MessageSentDistributedEventHandler(
             var messageCacheItem = await MessageManager.GetCacheAsync(eventData.Id);
 
             //统计消息
-            await MeasureAsync($"{nameof(StatMessageAsync)}", () => StatMessageAsync(messageCacheItem));
+            if (!eventData.ReportDispatched)
+            {
+                await MeasureAsync($"{nameof(StatMessageAsync)}", () => StatMessageAsync(messageCacheItem));
+            }
 
             //缓存会话单元计数增量
             await MeasureAsync($"{nameof(CachingUnitsAsync)}", () => CachingUnitsAsync(messageCacheItem));
@@ -129,13 +132,23 @@ public class MessageSentDistributedEventHandler(
             //await MeasureAsync($"{nameof(EnqueueSessionUnitIncrementJobAsync)}", () => EnqueueSessionUnitIncrementJobAsync(messageCacheItem, eventData.ReminderIdList, eventData.FollowerIdList));
 
             // 后台任务:开发者
-            await MeasureAsync($"{nameof(EnqueueDeveloperJobAsync)}", () => EnqueueDeveloperJobAsync(messageCacheItem));
+            if (!eventData.DeveloperDispatched)
+            {
+                await MeasureAsync($"{nameof(EnqueueDeveloperJobAsync)}", () => EnqueueDeveloperJobAsync(messageCacheItem));
+            }
 
             // 后台任务:AI
-            await MeasureAsync($"{nameof(EnqueueAiJobAsync)}", () => EnqueueAiJobAsync(messageCacheItem));
+            if (!eventData.AiDispatched)
+            {
+                await MeasureAsync($"{nameof(EnqueueAiJobAsync)}", () => EnqueueAiJobAsync(messageCacheItem));
+            }
 
             // 推送消息到客户端分布式事件
-            await MeasureAsync($"{nameof(PublishSendToClientDistributedAsync)}", () => PublishSendToClientDistributedAsync(messageCacheItem, eventData.ReminderIdList, eventData.FollowerIdList));
+            if (!eventData.RealtimeDispatched)
+            {
+                await MeasureAsync($"{nameof(PublishSendToClientDistributedAsync)}", () =>
+                    PublishSendToClientDistributedAsync(messageCacheItem, eventData.ReminderIdList, eventData.FollowerIdList));
+            }
 
             var totalExecutedMilliseconds = ExecutedMilliseconds.Sum(x => x.Value);
 

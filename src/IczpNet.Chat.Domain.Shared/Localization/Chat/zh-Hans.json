@@ -1,6 +1,21 @@
 {
   "culture": "zh-Hans",
   "texts": {
+    "Permission:ChatAdmin.CallRecording": "查看通话录制配置",
+    "Permission:ChatAdmin.CallRecording.Update": "修改通话录制配置",
+    "Permission:ChatAdmin.CallRecording.Manage": "管理通话录制任务",
+    "Permission:ChatAdmin.CallRecording.Playback": "查看自动通话录制成品",
+    "Permission:ChatAdmin.CallRecording.Share": "发送自动通话录制成品",
+    "Chat:CallRecordingOperationInvalid": "当前录制状态不支持此操作。",
+    "ChatSettings:CallRecordingEnabled": "通话录制开关",
+    "ChatSettings:CallRecordingMode": "通话录制模式",
+    "ChatSettings:CallRecordingMaxDurationSeconds": "通话录制最长时长（秒）",
+    "ChatSettings:CallRecordingRetentionDays": "通话录制保留天数",
+    "Chat:CallRecordingConsentInvalid": "录制选择无效，请刷新录制提示后重试。",
+    "Chat:CallRecordingConsentConflict": "此请求已保存不同的录制选择。",
+    "Chat:CallRecordingRoomUnavailable": "此通话当前无法接受录制选择。",
+    "Chat:CallRecordingListInvalid": "请选择 1 至 50 次通话查询录制。",
+    "Chat:CallRecordingPolicyInvalid": "通话录制配置无效。",
     "MyAccount": "我的账户",
     "SamplePageMessage": "Chat模块的示例页面",
 

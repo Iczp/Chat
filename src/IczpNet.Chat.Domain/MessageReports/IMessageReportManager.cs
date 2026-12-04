@@ -74,7 +74,7 @@ public interface IMessageReportManager
     /// 补偿
     /// </summary>
     /// <returns></returns>
-    Task CompensateAsync();
+    Task CompensateAsync(CancellationToken cancellationToken = default);
 }
 
 public interface IMessageReportAdminManager : IMessageReportManager

@@ -431,6 +431,7 @@ public class SessionUnit : BaseSessionEntity<Guid>, IChatOwner<long>, ISorting, 
 
     internal virtual void UpdateCounter(SessionUnitCounterInfo counter)
     {
+        Setting.InvalidateBadgeProjection();
         Setting.ReadMessageId = counter.ReadMessageId;
         PublicBadge = counter.PublicBadge;
         PrivateBadge = counter.PrivateBadge;

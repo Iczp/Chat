@@ -4,21 +4,19 @@ using IczpNet.Chat.Enums;
 using Microsoft.Extensions.Options;
 using System;
 using System.ComponentModel.DataAnnotations;
+using System.Data;
 using System.Linq;
 using System.Threading.Tasks;
 using Volo.Abp.Application.Dtos;
+using Volo.Abp.Uow;
 
 namespace IczpNet.Chat.MessageReports;
 
 public class MessageReportAppService(
-    IMessageReportDayRepository messageReportDayRepository,
-    IMessageReportMonthRepository messageReportMonthRepository,
-    IMessageReportHourRepository messageReportHourRepository,
-    IOptions<MessageReportOptions> options) : ChatAppService, IMessageReportAppService
+    IMessageReportFactRepository factRepository,
+    IOptions<MessageReportOptions> options,
+    IUnitOfWorkManager unitOfWorkManager) : ChatAppService, IMessageReportAppService
 {
-    public IMessageReportDayRepository MessageReportDayRepository { get; } = messageReportDayRepository;
-    public IMessageReportMonthRepository MessageReportMonthRepository { get; } = messageReportMonthRepository;
-    public IMessageReportHourRepository MessageReportHourRepository { get; } = messageReportHourRepository;
     public IOptions<MessageReportOptions> Options { get; } = options;
 
     protected IMessageReportManager MessageReportManager => LazyServiceProvider.LazyGetRequiredService<IMessageReportManager>();
@@ -48,22 +46,17 @@ public class MessageReportAppService(
         return Task.FromResult(Options.Value);
     }
 
-    protected async Task<IQueryable<MessageReportBase>> CreateQueryableAsync(MessageReportTypes granularity)
+    private IUnitOfWork BeginConsistentRead()
     {
-
-        IQueryable<MessageReportBase> queryable = granularity switch
-        {
-            MessageReportTypes.Day => await MessageReportDayRepository.GetQueryableAsync(),
-            MessageReportTypes.Hour => await MessageReportHourRepository.GetQueryableAsync(),
-            MessageReportTypes.Month => await MessageReportMonthRepository.GetQueryableAsync(),
-            _ => throw new NotImplementedException()
-        };
-        return queryable;
+        return Options.Value.DurableFactsEnabled
+            ? unitOfWorkManager.Begin(requiresNew: true, isTransactional: true, isolationLevel: IsolationLevel.Serializable)
+            : null;
     }
 
     protected async Task<PagedResultDto<MessageReportDto>> GetListInternalAsync(MessageReportGetListInput input)
     {
-        var queryable = await CreateQueryableAsync(input.ReportType);
+        using var read = BeginConsistentRead();
+        var queryable = await factRepository.GetTotalsAsync(input.ReportType, Options.Value.DurableFactsEnabled);
 
         var query = queryable
            .WhereIf(input.SessionId.HasValue, x => x.SessionId == input.SessionId)
@@ -73,7 +66,18 @@ public class MessageReportAppService(
            .WhereIf(input.EndDateBucket.HasValue, x => x.DateBucket < input.EndDateBucket)
            ;
 
-        return await GetPagedListAsync<MessageReportBase, MessageReportDto>(query, input, x => x.OrderByDescending(x => x.DateBucket));
+        var page = await GetPagedListAsync(query.Select(x => new MessageReportDto
+        {
+            SessionId = x.SessionId,
+            MessageType = x.MessageType,
+            DateBucket = x.DateBucket,
+            Count = x.Count
+        }), input, x => x.OrderByDescending(x => x.DateBucket));
+        if (read != null)
+        {
+            await read.CompleteAsync();
+        }
+        return page;
     }
 
     /// <summary>
@@ -87,7 +91,8 @@ public class MessageReportAppService(
 
     protected async Task<PagedResultDto<MessageSummaryDto>> GetSummaryInternalAsync(MessageReportSummaryGetListInput input)
     {
-        var queryable = await CreateQueryableAsync(input.ReportType);
+        using var read = BeginConsistentRead();
+        var queryable = await factRepository.GetTotalsAsync(input.ReportType, Options.Value.DurableFactsEnabled);
 
         var query = queryable
             .WhereIf(input.SessionId.HasValue, x => x.SessionId == input.SessionId)
@@ -102,7 +107,12 @@ public class MessageReportAppService(
                 DateBucket = x.Key,
                 TotalCount = x.Sum(y => y.Count),
             });
-        return await GetPagedListAsync(query, input, x => x.OrderByDescending(x => x.DateBucket));
+        var page = await GetPagedListAsync(query, input, x => x.OrderByDescending(x => x.DateBucket));
+        if (read != null)
+        {
+            await read.CompleteAsync();
+        }
+        return page;
     }
 
     /// <summary>

@@ -1537,13 +1537,9 @@ ProcessingKey
 
 除非任务明确要求，不要自动生成 Migration。
 
-禁止自动执行：
-
-```text
-dotnet ef database update
-```
-
-禁止自动运行 DbMigrator 修改实际数据库。
+任务需要更新 Chat 数据库结构时，可以直接应用相关的现有 Migration，无需再次确认。
+优先使用部署目录的 `migrate-chat.ps1`，也可以使用项目 DbMigrator 或 `dotnet ef database update`。
+执行前核对目标环境、数据库名称和待应用的迁移，执行后核对迁移历史及相关结构。
 
 如果 Entity 已修改但未生成 Migration，要明确说明。
 

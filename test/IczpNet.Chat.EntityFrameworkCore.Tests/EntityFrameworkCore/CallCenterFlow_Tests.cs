@@ -12,13 +12,16 @@ using IczpNet.Chat.ServiceStates;
 using IczpNet.Chat.Sessions;
 using IczpNet.Chat.SessionUnits;
 using IczpNet.Chat.ShopWaiters;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using NSubstitute;
 using Volo.Abp.DistributedLocking;
 using Volo.Abp.Domain.Repositories;
+using Volo.Abp.EntityFrameworkCore;
 using Volo.Abp.Modularity;
 using Volo.Abp.Timing;
+using Volo.Abp.Uow;
 using Xunit;
 
 namespace IczpNet.Chat.EntityFrameworkCore;
@@ -45,8 +48,13 @@ public class CallCenterFlow_Tests : ChatTestBase<CallCenterFlowTestModule>
         CallCenterOverflowStrategy overflow, CallCenterAssignmentStatus expected)
     {
         long customerId = 0, shopId = 0;
+        var sessionId = Guid.NewGuid();
         await WithUnitOfWorkAsync(async () =>
         {
+            var context = await ServiceProvider.GetRequiredService<IDbContextProvider<ChatDbContext>>().GetDbContextAsync();
+            var session = new Session(sessionId, sessionId.ToString("N"), (Channels)0);
+            context.Add(session);
+            context.Entry(session).Property(x => x.LastMessageSeq).CurrentValue = 2;
             var types = ServiceProvider.GetRequiredService<IRepository<ChatObjectType, string>>();
             var objects = ServiceProvider.GetRequiredService<IRepository<ChatObject, long>>();
             async Task<ChatObjectType> TypeAsync(ChatObjectTypeEnums type)
@@ -62,7 +70,6 @@ public class CallCenterFlow_Tests : ChatTestBase<CallCenterFlowTestModule>
             config.Configure(CallCenterDistributionStrategy.ShopKeeper, overflow, 1, 30, true);
             await ServiceProvider.GetRequiredService<IRepository<CallCenterConfiguration, Guid>>().InsertAsync(config, autoSave: true);
         });
-        var sessionId = Guid.NewGuid();
         var message = new Message(new SessionUnitCacheItem
         {
             Id = Guid.NewGuid(), SessionId = sessionId, OwnerId = customerId,
@@ -70,7 +77,20 @@ public class CallCenterFlow_Tests : ChatTestBase<CallCenterFlowTestModule>
             DestinationObjectType = ChatObjectTypeEnums.ShopKeeper
         }) { CreationTime = ServiceProvider.GetRequiredService<IClock>().Now };
         typeof(Message).GetProperty(nameof(Message.Id))!.SetValue(message, 100L);
+        message.SetSessionSeq(1);
         var manager = ServiceProvider.GetRequiredService<ICallCenterManager>();
+        if (expected == CallCenterAssignmentStatus.Queued)
+        {
+            using (var outer = ServiceProvider.GetRequiredService<IUnitOfWorkManager>()
+                .Begin(requiresNew: true, isTransactional: true))
+            {
+                await manager.ProcessInboxMessageAsync(message);
+                await outer.SaveChangesAsync();
+                Assert.NotNull(await manager.GetAssignmentAsync(sessionId));
+                await outer.RollbackAsync();
+            }
+            Assert.Null(await manager.GetAssignmentAsync(sessionId));
+        }
         await manager.ProcessMessageAsync(message);
         var assignment = await manager.GetAssignmentAsync(sessionId);
         Assert.Equal(expected, assignment!.Status);
@@ -80,6 +100,22 @@ public class CallCenterFlow_Tests : ChatTestBase<CallCenterFlowTestModule>
             await manager.CancelQueueAsync(sessionId, customerId);
             await manager.CancelQueueAsync(sessionId, customerId);
             Assert.Null(await manager.GetAssignmentAsync(sessionId));
+            await WithUnitOfWorkAsync(new AbpUnitOfWorkOptions { IsTransactional = true },
+                () => manager.ProcessInboxMessageAsync(message));
+            typeof(Message).GetProperty(nameof(Message.Id))!.SetValue(message, 101L);
+            message.SetSessionSeq(2);
+            await WithUnitOfWorkAsync(new AbpUnitOfWorkOptions { IsTransactional = true },
+                () => manager.ProcessInboxMessageAsync(message));
+            Assert.Null(await manager.GetAssignmentAsync(sessionId));
+
+            typeof(Message).GetProperty(nameof(Message.Id))!.SetValue(message, 102L);
+            message.SetSessionSeq(3);
+            await WithUnitOfWorkAsync(new AbpUnitOfWorkOptions { IsTransactional = true },
+                () => manager.ProcessInboxMessageAsync(message));
+            var reopened = await manager.GetAssignmentAsync(sessionId);
+            Assert.Equal(assignment.Id, reopened!.Id);
+            Assert.Equal(102L, reopened.LastActivityMessageId);
+            Assert.Equal(2L, reopened.CancelledThroughSessionSeq);
         }
     }
 

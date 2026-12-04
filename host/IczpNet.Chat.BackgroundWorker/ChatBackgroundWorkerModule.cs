@@ -3,9 +3,9 @@ using IczpNet.Chat.AiProviders;
 using IczpNet.Chat.IdentityUsers;
 using IczpNet.Chat.Medias;
 using IczpNet.Chat.MessageSections.Messages;
+using IczpNet.Chat.MessageReports;
 using IczpNet.Chat.EntityFrameworkCore;
 using IczpNet.Chat.Options;
-using IczpNet.RedisDistributedEventBus;
 using IczpNet.AbpCommons.Extensions;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -24,7 +24,11 @@ using Volo.Abp.BlobStoring.Minio;
 using Volo.Abp.Caching.StackExchangeRedis;
 using Volo.Abp.Caching;
 using Volo.Abp.EntityFrameworkCore;
+using Volo.Abp.EntityFrameworkCore.DistributedEvents;
 using Volo.Abp.EntityFrameworkCore.SqlServer;
+using Volo.Abp.EventBus.Distributed;
+using Volo.Abp.Domain.Entities.Events.Distributed;
+using Volo.Abp.Users;
 using Volo.Abp.Modularity;
 using Volo.Abp.PermissionManagement.EntityFrameworkCore;
 using Volo.Abp.SettingManagement.EntityFrameworkCore;
@@ -36,7 +40,7 @@ namespace IczpNet.Chat;
     typeof(ChatBackgroundJobsModule), typeof(ChatAiProvidersModule), typeof(AbpBackgroundWorkersQuartzModule),
     typeof(AbpEntityFrameworkCoreSqlServerModule), typeof(AbpPermissionManagementEntityFrameworkCoreModule),
     typeof(AbpSettingManagementEntityFrameworkCoreModule),
-    typeof(AbpBlobStoringMinioModule), typeof(RedisDistributedEventBusModule),
+    typeof(AbpBlobStoringMinioModule),
     typeof(AbpAspNetCoreSerilogModule), typeof(Volo.Abp.DistributedLocking.AbpDistributedLockingModule))]
 public class ChatBackgroundWorkerModule : AbpModule
 {
@@ -49,6 +53,11 @@ public class ChatBackgroundWorkerModule : AbpModule
 
     public override async System.Threading.Tasks.Task OnPostApplicationInitializationAsync(ApplicationInitializationContext context)
     {
+        if (context.ServiceProvider.GetRequiredService<IConfiguration>()
+            .GetValue<bool>("MessageOptions:DurableDeveloperDispatchEnabled"))
+        {
+            await context.AddBackgroundWorkerAsync<IczpNet.Chat.Developers.WebhookDeliveryWorker>();
+        }
         if (context.ServiceProvider.GetRequiredService<IConfiguration>().GetValue("Chat:Workers:EnablePeriodic", true))
         {
             await context.AddBackgroundWorkerAsync<IczpNet.Chat.SessionUnits.SessionUnitFlushWorker>();
@@ -57,6 +66,7 @@ public class ChatBackgroundWorkerModule : AbpModule
             await context.AddBackgroundWorkerAsync<IczpNet.Chat.SessionUnits.SessionUnitDisposalCleanupWorker>();
             await context.AddBackgroundWorkerAsync<IczpNet.Chat.CallCenters.CallCenterQueueWorker>();
             await context.AddBackgroundWorkerAsync<IczpNet.Chat.Calls.CallCompensationWorker>();
+            await context.AddBackgroundWorkerAsync<IczpNet.Chat.Calls.CallRecordingWorker>();
         }
     }
 
@@ -94,15 +104,68 @@ public class ChatBackgroundWorkerModule : AbpModule
         Configure<AbpDistributedCacheOptions>(options => options.KeyPrefix = configuration["Cache:KeyPrefix"] ?? "Chat:");
         Configure<AbpBackgroundJobOptions>(options => options.IsJobExecutionEnabled = true);
         Configure<AbpBackgroundWorkerOptions>(options => options.IsEnabled = true);
+        var durableReports = configuration.GetValue<bool>("MessageReport:DurableFactsEnabled");
+        var durableIdentity = configuration.GetValue<bool>("IM:Events:DurableIdentityEnabled");
+        var durableAi = configuration.GetValue<bool>("AiRunDispatcher:DurableDispatchEnabled");
+        var durableRealtime = configuration.GetValue<bool>("MessageOptions:DurableRealtimeDispatchEnabled");
+        var durableCallCenter = configuration.GetValue<bool>("MessageOptions:DurableCallCenterDispatchEnabled");
+        var durableDeveloper = configuration.GetValue<bool>("MessageOptions:DurableDeveloperDispatchEnabled");
+        if (durableAi && !configuration.GetValue("AiRunDispatcher:Enabled", true))
+        {
+            throw new InvalidOperationException("Durable AI dispatch requires the AI run dispatcher on the Chat Worker.");
+        }
         // Redis Pub/Sub broadcasts to every Host. This worker owns the two durable
         // Chat business handlers; SignalR/connection handlers remain on Chat API.
-        PostConfigure<Volo.Abp.EventBus.Distributed.AbpDistributedEventBusOptions>(options =>
+        PostConfigure<AbpDistributedEventBusOptions>(options =>
         {
             options.Handlers.Clear();
             options.Handlers.Add(typeof(MessageSentDistributedEventHandler));
             options.Handlers.Add(typeof(IczpNet.Chat.CallCenters.CallCenterMessageSentHandler));
             options.Handlers.Add(typeof(SeedDataByUserCreatedDistributedEventHandler));
+            if (durableReports)
+            {
+                options.Handlers.Add(typeof(MessageReportRequestedEventHandler));
+            }
+            if (durableAi)
+            {
+                options.Handlers.Add(typeof(MessageAiRequestedEventHandler));
+            }
+            if (durableCallCenter)
+            {
+                options.Handlers.Add(typeof(IczpNet.Chat.CallCenters.MessageCallCenterRequestedEventHandler));
+            }
+            if (durableDeveloper)
+            {
+                options.Handlers.Add(typeof(IczpNet.Chat.Developers.MessageDeveloperRequestedEventHandler));
+            }
+            if (durableReports || durableAi || durableRealtime || durableCallCenter || durableDeveloper)
+            {
+                options.Outboxes.Configure(ChatEntityFrameworkCoreModule.MessageOutboxName, outbox =>
+                    outbox.IsSendingEnabled = true);
+            }
+            if (durableReports || durableIdentity || durableAi || durableCallCenter || durableDeveloper)
+            {
+                options.Inboxes.Configure(ChatEntityFrameworkCoreModule.MessageOutboxName, inbox =>
+                {
+                    inbox.UseDbContext<ChatDbContext>();
+                    inbox.EventSelector = type => (durableReports && type == typeof(MessageReportRequestedEto)) ||
+                        (durableAi && type == typeof(MessageAiRequestedEto)) ||
+                        (durableCallCenter && type == typeof(MessageCallCenterRequestedEto)) ||
+                        (durableDeveloper && type == typeof(MessageDeveloperRequestedEto)) ||
+                        (durableIdentity && type == typeof(EntityCreatedEto<UserEto>));
+                });
+            }
         });
+        if (durableReports || durableIdentity || durableAi || durableCallCenter || durableDeveloper)
+        {
+            Configure<AbpEventBusBoxesOptions>(options =>
+            {
+                options.InboxWaitingEventMaxCount = 100;
+                options.InboxProcessorFailurePolicy = InboxProcessorFailurePolicy.RetryLater;
+                options.InboxProcessorRetryBackoffFactor = 2;
+                options.InboxProcessorMaxRetryCount = 8;
+            });
+        }
         Configure<AbpDbContextOptions>(options => options.UseSqlServer(sql => sql.CommandTimeout(60000)));
         Configure<AbpBlobStoringOptions>(options => options.Containers.ConfigureDefault(container => container.UseMinio(minio =>
         {

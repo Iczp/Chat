@@ -15,6 +15,7 @@ using System.Linq.Expressions;
 using System.Text;
 using System.Threading.Tasks;
 using Volo.Abp.EntityFrameworkCore;
+using Volo.Abp.Uow;
 
 namespace IczpNet.Chat.Repositories;
 
@@ -289,11 +290,25 @@ public class SessionUnitRepository(IDbContextProvider<ChatDbContext> dbContextPr
     public async Task<long> ClearBadgeAsync(long ownerId)
     {
         var stopwatch = Stopwatch.StartNew();
+        var unitsOfWork = LazyServiceProvider.LazyGetRequiredService<IUnitOfWorkManager>();
+        using var unitOfWork = unitsOfWork.Begin(requiresNew: true, isTransactional: true);
         var context = await GetDbContextAsync();
         Logger.LogInformation("{method} ownerId:{ownerId} [START]", nameof(ClearBadgeAsync), ownerId);
 
-        //清除角标
-        //return 
+        var units = context.SessionUnit.Where(unit => unit.OwnerId == ownerId);
+        var settings = context.SessionUnitSetting
+            .Where(setting => units.Any(unit => unit.Id == setting.SessionUnitId))
+            .Select(setting => new
+            {
+                Setting = setting,
+                SessionHead = units.Where(unit => unit.Id == setting.SessionUnitId && unit.SessionId.HasValue)
+                    .Select(unit => (long?)unit.Session.LastMessageSeq).SingleOrDefault() ?? 0L
+            });
+        await settings.ExecuteUpdateAsync(setters => setters
+            .SetProperty(row => row.Setting.ClearBadgeSessionSeq, row => row.SessionHead)
+            .SetProperty(row => row.Setting.BadgeAppliedSeq, row => row.SessionHead)
+            .SetProperty(row => row.Setting.CounterVersion, row => row.Setting.CounterVersion + 1));
+
         var result = await context.SessionUnit
             .Where(x => x.OwnerId == ownerId)
             .ExecuteUpdateAsync(s => s
@@ -304,6 +319,7 @@ public class SessionUnitRepository(IDbContextProvider<ChatDbContext> dbContextPr
                  .SetProperty(b => b.RemindAllCount, b => 0)
                  .SetProperty(b => b.LastModificationTime, b => Clock.Now)
              );
+        await unitOfWork.CompleteAsync();
         Logger.LogInformation("{method} ownerId:{ownerId},[END] Elapsed:{elapsed}ms", nameof(ClearBadgeAsync), ownerId, stopwatch.ElapsedMilliseconds);
         return result;
     }
@@ -329,10 +345,129 @@ public class SessionUnitRepository(IDbContextProvider<ChatDbContext> dbContextPr
         return result;
     }
 
-    public Task<int> BatchUpdateAsync(List<SessionUnitCacheItem> items)
+    public async Task<int> BatchUpdateAsync(List<SessionUnitCacheItem> items)
     {
-        return BatchUpdateBulkExtensionsAsync(items);
-        //return BatchUpdateSqlRawAsync(items);
+        if (items.Count == 0) return 0;
+
+        var context = await GetDbContextAsync();
+        var ids = items.Select(item => item.Id).ToList();
+        // FlushDirtyProcessingJob keeps these reads stable through the bulk write
+        // in the same repeatable-read transaction.
+        var state = await context.SessionUnit.AsNoTracking().Where(unit => ids.Contains(unit.Id))
+            .Select(unit => new
+            {
+                unit.Id, unit.LastMessageId, unit.Setting.CounterVersion,
+                unit.Setting.ClearBadgeSessionSeq, unit.Setting.BadgeAppliedSeq
+            })
+            .ToDictionaryAsync(unit => unit.Id);
+        var current = new List<SessionUnitCacheItem>();
+        var staleWithKnownBaseline = new List<Guid>();
+        var unsequenced = new List<Guid>();
+        foreach (var item in items)
+        {
+            if (!state.TryGetValue(item.Id, out var unit)) continue;
+            if (item.CounterVersion.GetValueOrDefault() != unit.CounterVersion)
+            {
+                if (unit.ClearBadgeSessionSeq.HasValue) staleWithKnownBaseline.Add(unit.Id);
+                continue;
+            }
+            if (!unit.LastMessageId.HasValue || unit.LastMessageId <= item.LastMessageId)
+            {
+                current.Add(item);
+                if (unit.BadgeAppliedSeq > 0) unsequenced.Add(unit.Id);
+            }
+        }
+
+        // Legacy cache increments do not certify a contiguous SessionSeq window.
+        if (unsequenced.Count != 0)
+        {
+            await context.SessionUnitSetting.Where(setting => unsequenced.Contains(setting.SessionUnitId))
+                .ExecuteUpdateAsync(setters => setters.SetProperty(setting => setting.BadgeAppliedSeq, 0L));
+        }
+        var persisted = await BatchUpdateBulkExtensionsAsync(current);
+        return persisted + await RestoreBadgeProjectionsAsync(staleWithKnownBaseline);
+    }
+
+    [UnitOfWork(true)]
+    public async Task<int> RestoreBadgeProjectionsAsync(List<Guid> unitIds)
+    {
+        if (unitIds.Count == 0) return 0;
+
+        var context = await GetDbContextAsync();
+        var units = context.SessionUnit.IgnoreAutoIncludes().Where(unit => unitIds.Contains(unit.Id) && unit.SessionId.HasValue &&
+            unit.Setting.ClearBadgeSessionSeq.HasValue);
+        var settings = units.Select(unit => new { unit.Setting, SessionHead = unit.Session.LastMessageSeq });
+        await settings.ExecuteUpdateAsync(setters =>
+            setters.SetProperty(row => row.Setting.BadgeAppliedSeq, row => row.SessionHead));
+
+        var scopes = units.Select(unit => new
+        {
+            Unit = unit,
+            ReadSessionSeq = context.Message.Where(message => message.SessionId == unit.SessionId &&
+                message.Id == unit.Setting.ReadMessageId).Select(message => (long?)message.SessionSeq).FirstOrDefault() ?? 0L
+        });
+        var visible = from scope in scopes
+            join message in context.Message on scope.Unit.SessionId equals message.SessionId
+            where
+                scope.Unit.Setting.IsEnabled && !scope.Unit.Setting.IsKilled && !scope.Unit.Session.IsDeleted &&
+                !message.IsRollbacked && !message.RollbackTime.HasValue &&
+                message.SenderSessionUnitId != scope.Unit.Id && message.SenderId != scope.Unit.OwnerId &&
+                (!message.IsPrivate || message.ReceiverSessionUnitId == scope.Unit.Id) &&
+                (!scope.Unit.Setting.StartMessageId.HasValue || message.Id > scope.Unit.Setting.StartMessageId) &&
+                (!scope.Unit.Setting.EndMessageId.HasValue || message.Id <= scope.Unit.Setting.EndMessageId) &&
+                (!scope.Unit.Setting.HistoryFristTime.HasValue || message.CreationTime >= scope.Unit.Setting.HistoryFristTime) &&
+                (!scope.Unit.Setting.HistoryLastTime.HasValue || message.CreationTime < scope.Unit.Setting.HistoryLastTime) &&
+                (!scope.Unit.Setting.ClearTime.HasValue || message.CreationTime > scope.Unit.Setting.ClearTime) &&
+                (!scope.Unit.Setting.ReadMessageId.HasValue ||
+                    (scope.ReadSessionSeq > 0 ? message.SessionSeq > scope.ReadSessionSeq ||
+                        (message.SessionSeq == 0 && message.Id > scope.Unit.Setting.ReadMessageId) :
+                        message.Id > scope.Unit.Setting.ReadMessageId)) &&
+                (scope.Unit.Setting.ClearBadgeSessionSeq == 0 || message.SessionSeq > scope.Unit.Setting.ClearBadgeSessionSeq) &&
+                message.SessionSeq <= scope.Unit.Setting.BadgeAppliedSeq &&
+                !message.DeletedList.Any(record => record.SessionUnitId == scope.Unit.Id)
+            select new { UnitId = scope.Unit.Id, message.Id, message.IsPrivate, message.IsRemindAll };
+        var facts = from message in visible
+            join reminder in context.MessageReminder
+                on new { SessionUnitId = message.UnitId, MessageId = message.Id }
+                equals new { reminder.SessionUnitId, reminder.MessageId } into reminders
+            from reminder in reminders.DefaultIfEmpty()
+            join follower in context.MessageFollower
+                on new { SessionUnitId = message.UnitId, MessageId = message.Id }
+                equals new { follower.SessionUnitId, follower.MessageId } into followers
+            from follower in followers.DefaultIfEmpty()
+            select new { message.UnitId, message.IsPrivate, message.IsRemindAll, Reminder = reminder != null, Follower = follower != null };
+        var totals = facts.GroupBy(row => row.UnitId).Select(group => new
+        {
+            Id = group.Key,
+            PublicBadge = (int?)group.Count(row => !row.IsPrivate),
+            PrivateBadge = (int?)group.Count(row => row.IsPrivate),
+            RemindAllCount = (int?)group.Count(row => row.IsRemindAll),
+            RemindMeCount = (int?)group.Count(row => row.Reminder),
+            FollowingCount = (int?)group.Count(row => row.Follower)
+        });
+        var restored = await (from unit in units.AsTracking()
+            join total in totals on unit.Id equals total.Id into summaries
+            from total in summaries.DefaultIfEmpty()
+            select new
+            {
+                Unit = unit,
+                PublicBadge = total.PublicBadge ?? 0,
+                PrivateBadge = total.PrivateBadge ?? 0,
+                RemindAllCount = total.RemindAllCount ?? 0,
+                RemindMeCount = total.RemindMeCount ?? 0,
+                FollowingCount = total.FollowingCount ?? 0
+            }).ToListAsync();
+        foreach (var row in restored)
+        {
+            var entry = context.Entry(row.Unit);
+            entry.Property(unit => unit.PublicBadge).CurrentValue = row.PublicBadge;
+            entry.Property(unit => unit.PrivateBadge).CurrentValue = row.PrivateBadge;
+            entry.Property(unit => unit.RemindAllCount).CurrentValue = row.RemindAllCount;
+            entry.Property(unit => unit.RemindMeCount).CurrentValue = row.RemindMeCount;
+            entry.Property(unit => unit.FollowingCount).CurrentValue = row.FollowingCount;
+        }
+        await context.SaveChangesAsync();
+        return restored.Count;
     }
 
     protected virtual async Task<int> BatchUpdateSqlRawAsync(List<SessionUnitCacheItem> items)

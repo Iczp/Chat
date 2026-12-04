@@ -19,6 +19,7 @@ public class CallCenterAssignment : BaseEntity<Guid>
     public DateTime QueuedAt { get; private set; }
     public DateTime LastActivityAt { get; private set; }
     public long LastActivityMessageId { get; private set; }
+    public long CancelledThroughSessionSeq { get; private set; }
 
     protected CallCenterAssignment() { }
 
@@ -53,6 +54,19 @@ public class CallCenterAssignment : BaseEntity<Guid>
         if (messageId <= 0) throw new ArgumentOutOfRangeException(nameof(messageId));
         if (messageId > LastActivityMessageId) LastActivityMessageId = messageId;
         if (time > LastActivityAt) LastActivityAt = time;
+    }
+
+    public void Cancel(long sessionSeq)
+    {
+        CancelledThroughSessionSeq = Math.Max(CancelledThroughSessionSeq, sessionSeq);
+        IsDeleted = true;
+    }
+
+    public void Restore()
+    {
+        IsDeleted = false;
+        DeletionTime = null;
+        DeleterId = null;
     }
 
     /// <summary>Only assigned conversations within the activity window consume capacity.</summary>

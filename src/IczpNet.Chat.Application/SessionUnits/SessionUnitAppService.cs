@@ -733,9 +733,9 @@ public class SessionUnitAppService(
     [HttpPost]
     public async Task<long> ClearBadgeAsync(long ownerId)
     {
-
+        await CheckPolicyForUserAsync(ownerId, () => CheckPolicyAsync(GetBadgePolicyName));
         var result = await Repository.ClearBadgeAsync(ownerId);
-        var clearResult = await SessionUnitCacheManager.ClearBadgeAsync(ownerId);
+        await SessionUnitCacheManager.ClearBadgeAsync(ownerId);
         return result;
     }
 

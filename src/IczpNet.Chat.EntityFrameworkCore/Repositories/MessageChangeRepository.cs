@@ -193,17 +193,38 @@ public class MessageChangeRepository(
         };
     }
 
-    public async Task<List<Guid>> GetRollbackRecipientsAsync(Guid sessionId, long messageId, List<Guid> candidateUnitIds,
+    public Task<List<Guid>> GetRollbackRecipientsAsync(Guid sessionId, long messageId, List<Guid> candidateUnitIds,
+        CancellationToken cancellationToken = default)
+        => GetMessageRecipientsAsync(sessionId, messageId, candidateUnitIds, includeRecalled: true, cancellationToken);
+
+    public Task<List<Guid>> GetVisibleRecipientsAsync(Guid sessionId, long messageId, List<Guid> candidateUnitIds,
+        CancellationToken cancellationToken = default)
+        => GetMessageRecipientsAsync(sessionId, messageId, candidateUnitIds, includeRecalled: false, cancellationToken);
+
+    public async Task<List<Guid>> GetActiveRecipientsAsync(Guid sessionId, List<Guid> candidateUnitIds,
         CancellationToken cancellationToken = default)
     {
         if (candidateUnitIds.Count == 0)
             return [];
 
         var db = await GetDbContextAsync();
+        var eligible = db.SessionUnit.Where(unit => unit.SessionId == sessionId && !unit.Session.IsDeleted &&
+            unit.Setting.IsEnabled && !unit.Setting.IsKilled).Select(unit => unit.Id);
+        return await GetRecipientsInBatchesAsync(eligible, candidateUnitIds, cancellationToken);
+    }
+
+    private async Task<List<Guid>> GetMessageRecipientsAsync(Guid sessionId, long messageId,
+        List<Guid> candidateUnitIds, bool includeRecalled, CancellationToken cancellationToken)
+    {
+        if (candidateUnitIds.Count == 0)
+            return [];
+
+        var db = await GetDbContextAsync();
         var eligible = from message in db.Message
-                       where message.Id == messageId && message.SessionId == sessionId
+                       where message.Id == messageId && message.SessionId == sessionId && !message.Session.IsDeleted &&
+                             (includeRecalled || (!message.IsRollbacked && !message.RollbackTime.HasValue))
                        from unit in message.Session.UnitList
-                       where !unit.Setting.IsKilled &&
+                       where unit.Setting.IsEnabled && !unit.Setting.IsKilled &&
                              (!message.IsPrivate || message.SenderSessionUnitId == unit.Id || message.ReceiverSessionUnitId == unit.Id) &&
                              (!unit.Setting.StartMessageId.HasValue || message.Id > unit.Setting.StartMessageId) &&
                              (!unit.Setting.EndMessageId.HasValue || message.Id <= unit.Setting.EndMessageId) &&
@@ -212,6 +233,12 @@ public class MessageChangeRepository(
                              (!unit.Setting.ClearTime.HasValue || message.CreationTime > unit.Setting.ClearTime) &&
                              !message.DeletedList.Any(recorder => recorder.SessionUnitId == unit.Id)
                        select unit.Id;
+        return await GetRecipientsInBatchesAsync(eligible, candidateUnitIds, cancellationToken);
+    }
+
+    private static async Task<List<Guid>> GetRecipientsInBatchesAsync(IQueryable<Guid> eligible,
+        List<Guid> candidateUnitIds, CancellationToken cancellationToken)
+    {
         var recipients = new List<Guid>();
         foreach (var batch in candidateUnitIds.Distinct().Chunk(500))
             recipients.AddRange(await eligible.Where(id => batch.Contains(id)).ToListAsync(cancellationToken));

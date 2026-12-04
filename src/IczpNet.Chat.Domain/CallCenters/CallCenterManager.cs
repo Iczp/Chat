@@ -15,7 +15,9 @@ using System.Linq;
 using System.Threading.Tasks;
 using Volo.Abp.Domain.Services;
 using Volo.Abp.Domain.Repositories;
+using Volo.Abp.Data;
 using Volo.Abp.DistributedLocking;
+using Volo.Abp.Threading;
 using Volo.Abp.Uow;
 using Volo.Abp;
 
@@ -51,6 +53,12 @@ public class CallCenterManager(ISessionUnitManager sessionUnitManager,
 
     public Task<CallCenterAssignment> GetAssignmentAsync(Guid sessionId) =>
         Assignments.FindAsync(x => x.SessionId == sessionId);
+
+    private async Task<CallCenterAssignment> FindAssignmentIncludingCancelledAsync(Guid sessionId)
+    {
+        using var includeDeleted = LazyServiceProvider.LazyGetRequiredService<IDataFilter<ISoftDelete>>().Disable();
+        return await GetAssignmentAsync(sessionId);
+    }
 
     private async Task<CallCenterConfiguration> GetConfigurationAsync(long shopKeeperId) =>
         await Configurations.FindAsync(x => x.ShopKeeperId == shopKeeperId)
@@ -96,7 +104,20 @@ public class CallCenterManager(ISessionUnitManager sessionUnitManager,
         return true;
     }
 
-    public async Task ProcessMessageAsync(Message message)
+    public Task ProcessMessageAsync(Message message) => ProcessMessageAsync(message, null);
+
+    public Task ProcessInboxMessageAsync(Message message)
+    {
+        var transaction = UnitOfWorkManager.Current;
+        if (transaction?.Options.IsTransactional != true)
+        {
+            throw new InvalidOperationException("Call center inbox handling requires a transactional unit of work.");
+        }
+
+        return ProcessMessageAsync(message, transaction);
+    }
+
+    private async Task ProcessMessageAsync(Message message, IUnitOfWork inboxTransaction)
     {
         if (message.MessageType == MessageTypes.Cmd || !message.SessionId.HasValue || !message.SenderId.HasValue || !message.ReceiverId.HasValue)
             return;
@@ -110,10 +131,16 @@ public class CallCenterManager(ISessionUnitManager sessionUnitManager,
         if (customer == null || shop == null) return;
         var shopKeeperId = shop.ObjectType == ChatObjectTypeEnums.ShopKeeper ? shop.Id : shop.ParentId;
         if (!shopKeeperId.HasValue) return;
-        await using var handle = await LockShopAsync(shopKeeperId.Value);
-        using var uow = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: true);
+        var handle = await LockShopAsync(shopKeeperId.Value);
+        await using var localHandle = inboxTransaction == null ? handle : null;
+        if (inboxTransaction != null)
+        {
+            // The Inbox processor commits after all handlers return.
+            inboxTransaction.Disposed += (_, _) => AsyncHelper.RunSync(() => handle.DisposeAsync().AsTask());
+        }
+        using var uow = UnitOfWorkManager.Begin(requiresNew: inboxTransaction == null, isTransactional: true);
         var configuration = await GetConfigurationAsync(shopKeeperId.Value);
-        var assignment = await GetAssignmentAsync(message.SessionId.Value);
+        var assignment = await FindAssignmentIncludingCancelledAsync(message.SessionId.Value);
         if (assignment == null)
         {
             assignment = new CallCenterAssignment(GuidGenerator.Create(), shopKeeperId.Value, message.SessionId.Value, customer.Id, message.CreationTime);
@@ -124,10 +151,18 @@ public class CallCenterManager(ISessionUnitManager sessionUnitManager,
         }
         else
         {
-            if (message.Id <= assignment.LastActivityMessageId)
+            if (message.Id <= assignment.LastActivityMessageId ||
+                (message.SessionSeq > 0 && message.SessionSeq <= assignment.CancelledThroughSessionSeq) ||
+                (assignment.IsDeleted && assignment.CancelledThroughSessionSeq == 0 &&
+                    assignment.DeletionTime is DateTime cancelledAt && message.CreationTime <= cancelledAt))
             {
                 await uow.CompleteAsync();
                 return;
+            }
+            if (assignment.IsDeleted)
+            {
+                assignment.Restore();
+                assignment.Queue(Clock.Now);
             }
             var wasExpired = assignment.Status == CallCenterAssignmentStatus.Assigned &&
                 !assignment.IsActive(Clock.Now, TimeSpan.FromMinutes(configuration.ActiveTimeoutMinutes));
@@ -177,7 +212,12 @@ public class CallCenterManager(ISessionUnitManager sessionUnitManager,
         using var uow = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: true);
         assignment = await GetAssignmentAsync(sessionId);
         if (assignment?.Status == CallCenterAssignmentStatus.Queued)
-            await Assignments.DeleteAsync(assignment);
+        {
+            var session = await LazyServiceProvider.LazyGetRequiredService<ISessionRepository>()
+                .FindAsync(sessionId, includeDetails: false);
+            assignment.Cancel(session?.LastMessageSeq ?? 0);
+            await Assignments.UpdateAsync(assignment);
+        }
         await uow.CompleteAsync();
     }
 
@@ -228,7 +268,7 @@ public class CallCenterManager(ISessionUnitManager sessionUnitManager,
         await using var transferLock = await LockShopAsync(shopKeeperId);
         using var transferUow = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: true);
         var customerSessionId = sessionUnit.SessionId ?? throw new InvalidOperationException("Customer session is missing.");
-        var assignment = await GetAssignmentAsync(customerSessionId);
+        var assignment = await FindAssignmentIncludingCancelledAsync(customerSessionId);
         if (expectedAgentId.HasValue && assignment?.AgentId != expectedAgentId.Value)
             throw new UserFriendlyException("接待人已变更，请刷新后重试。");
         if (assignment != null && (assignment.ShopKeeperId != shopKeeperId || assignment.CustomerId != sessionUnit.DestinationId))
@@ -242,6 +282,7 @@ public class CallCenterManager(ISessionUnitManager sessionUnitManager,
         }
         else
         {
+            assignment.Restore();
             assignment.Assign(waiterId);
             await Assignments.UpdateAsync(assignment);
         }

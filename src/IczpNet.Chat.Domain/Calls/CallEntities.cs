@@ -13,6 +13,7 @@ public class CallRecord : Entity<Guid>
     public CallSessionState State { get; set; }
     public long StateVersion { get; set; }
     public Guid InitiatorUnitId { get; set; }
+    public Guid? HostUnitId { get; set; }
     public long InitiatorOwnerId { get; set; }
     [MaxLength(128)]
     public string InitiatorDeviceId { get; set; }
@@ -119,6 +120,8 @@ public class CallWebhookEvent : Entity<string>
     [MaxLength(64)]
     public string EventType { get; set; }
     public DateTime ProcessedAt { get; set; }
+    [MaxLength(2048)] public string RecordingPayload { get; set; }
+    public DateTime? RecordingNextAttemptAtUtc { get; set; }
 
     protected CallWebhookEvent() { }
 

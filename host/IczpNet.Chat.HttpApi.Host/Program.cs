@@ -8,6 +8,9 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
 using Serilog;
 
+using IczpNet.AbpCommons.RabbitMq;
+using IczpNet.RedisDistributedEventBus;
+
 namespace IczpNet.Chat;
 
 public class Program
@@ -27,7 +30,8 @@ public class Program
                 .CreateLogger();
             builder.Host.UseSerilog();
             Log.Information("Starting IczpNet.Chat.HttpApi.Host. HostName:{HostName}", Dns.GetHostName());
-            await builder.AddApplicationAsync<ChatAppDeviceHttpApiHostModule>();
+            await builder.AddApplicationAsync<ChatAppDeviceHttpApiHostModule>(options =>
+                options.UseConfiguredEventBus(builder.Configuration, "chat-api-v1", typeof(RedisDistributedEventBusModule)));
             var app = builder.Build();
             await app.InitializeApplicationAsync();
             await app.RunAsync();

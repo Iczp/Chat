@@ -70,6 +70,13 @@ public class SessionUnitSetting : BaseEntity, IHasCreationTime, IHasModification
     [Comment("已读的消息")]
     public virtual long? ReadMessageId { get; set; }
 
+    // Null is reserved for existing units whose historical clear position was not recorded.
+    public virtual long? ClearBadgeSessionSeq { get; protected set; } = 0;
+
+    public virtual long CounterVersion { get; protected set; }
+
+    public virtual long BadgeAppliedSeq { get; protected set; }
+
     /// <summary>
     /// 已读的消息
     /// </summary>
@@ -426,6 +433,7 @@ public class SessionUnitSetting : BaseEntity, IHasCreationTime, IHasModification
     /// <param name="killerId"></param>
     internal virtual void Kill(DateTime killTime, KillTypes? killType = null, Guid? killerId = null)
     {
+        InvalidateBadgeProjection();
         IsKilled = true;
         KillTime = killTime;
         HistoryLastTime = killTime;
@@ -443,6 +451,10 @@ public class SessionUnitSetting : BaseEntity, IHasCreationTime, IHasModification
     /// <param name="changeSeq">会话变更序号。</param>
     internal virtual void ClearMessage(DateTime? clearTime, long? changeSeq = null)
     {
+        if (ClearTime != clearTime)
+        {
+            InvalidateBadgeProjection();
+        }
         ClearTime = clearTime;
 
     }
@@ -455,7 +467,20 @@ public class SessionUnitSetting : BaseEntity, IHasCreationTime, IHasModification
 
     internal virtual void SetBackgroundImage(string backgroundImage) => BackgroundImage = backgroundImage;
 
-    internal virtual void SetIsEnabled(bool v) => IsEnabled = v;
+    internal virtual void SetIsEnabled(bool v)
+    {
+        if (IsEnabled != v)
+        {
+            InvalidateBadgeProjection();
+        }
+        IsEnabled = v;
+    }
+
+    internal void InvalidateBadgeProjection()
+    {
+        CounterVersion = checked(CounterVersion + 1);
+        BadgeAppliedSeq = 0;
+    }
 
     internal virtual void SetLastSendMessage(Message message)
     {

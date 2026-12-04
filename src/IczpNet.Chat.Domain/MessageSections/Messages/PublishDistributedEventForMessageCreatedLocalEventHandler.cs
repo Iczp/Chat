@@ -1,5 +1,11 @@
 ﻿using IczpNet.Chat.Hosting;
+using IczpNet.Chat.MessageReports;
+using IczpNet.Chat.AiRuns;
+using IczpNet.Chat.Enums;
+using IczpNet.Chat.Options;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using System;
 using System.Linq;
 using System.Threading.Tasks;
 using Volo.Abp.DependencyInjection;
@@ -16,7 +22,12 @@ namespace IczpNet.Chat.MessageSections.Messages;
 /// </summary>
 public class PublishDistributedEventForMessageCreatedLocalEventHandler(
     ICurrentHosted currentHosted,
-    IDistributedEventBus distributedEventBus)
+    IDistributedEventBus distributedEventBus,
+    IOptions<MessageReportOptions> reportOptions,
+    IOptions<AiRunDispatcherOptions> aiOptions,
+    IOptions<MessageOptions> messageOptions,
+    IOptions<AbpDistributedEventBusOptions> eventBusOptions,
+    IUnitOfWorkManager unitOfWorkManager)
     :
     DomainService,
     ILocalEventHandler<EntityCreatedEventData<Message>>,
@@ -37,6 +48,43 @@ public class PublishDistributedEventForMessageCreatedLocalEventHandler(
 
     protected virtual async Task PublishDistributedEventAsync(Message message, bool onUnitOfWorkComplete = true, bool useOutbox = true)
     {
+        var reportDispatched = reportOptions.Value.DurableFactsEnabled;
+        var aiDispatched = aiOptions.Value.DurableDispatchEnabled;
+        var realtimeDispatched = messageOptions.Value.DurableRealtimeDispatchEnabled;
+        var callCenterDispatched = messageOptions.Value.DurableCallCenterDispatchEnabled;
+        var developerDispatched = messageOptions.Value.DurableDeveloperDispatchEnabled;
+        if (reportDispatched)
+        {
+            var sessionId = RequireTransactionalDispatch<MessageReportRequestedEto>(message, useOutbox);
+            await DistributedEventBus.PublishAsync(
+                new MessageReportRequestedEto(CurrentTenant.Id, message.Id, sessionId, message.SessionSeq),
+                onUnitOfWorkComplete: false, useOutbox: true);
+        }
+        if (aiDispatched && message.ReceiverId.HasValue &&
+            message.ReceiverId != message.SenderId && message.SenderSessionUnitId.HasValue)
+        {
+            var sessionId = RequireTransactionalDispatch<MessageAiRequestedEto>(message, useOutbox);
+            await DistributedEventBus.PublishAsync(
+                new MessageAiRequestedEto(CurrentTenant.Id, message.Id, sessionId, message.SessionSeq),
+                onUnitOfWorkComplete: false, useOutbox: true);
+        }
+        if (realtimeDispatched)
+        {
+            var sessionId = RequireTransactionalDispatch<MessageRealtimeRequestedEto>(message, useOutbox);
+            await DistributedEventBus.PublishAsync(
+                new MessageRealtimeRequestedEto(CurrentTenant.Id, message.Id, sessionId, message.SessionSeq),
+                onUnitOfWorkComplete: false, useOutbox: true);
+        }
+        if (callCenterDispatched && message.MessageType != MessageTypes.Cmd &&
+            (message.SenderType is ChatObjectTypeEnums.ShopKeeper or ChatObjectTypeEnums.ShopWaiter ||
+             message.ReceiverType is ChatObjectTypeEnums.ShopKeeper or ChatObjectTypeEnums.ShopWaiter))
+        {
+            var sessionId = RequireTransactionalDispatch<MessageCallCenterRequestedEto>(message, useOutbox);
+            await DistributedEventBus.PublishAsync(
+                new MessageCallCenterRequestedEto(CurrentTenant.Id, message.Id, sessionId, message.SessionSeq),
+                onUnitOfWorkComplete: false, useOutbox: true);
+        }
+
         var eventData = new MessageSentEto()
         {
             Id = message.Id,
@@ -44,10 +92,36 @@ public class PublishDistributedEventForMessageCreatedLocalEventHandler(
             FollowerIdList = [.. message.MessageFollowerList.Select(x => x.SessionUnitId)],
             HostName = CurrentHosted.Name,
             PublishTime = Clock.Now,
+            ReportDispatched = reportDispatched,
+            AiDispatched = aiDispatched,
+            RealtimeDispatched = realtimeDispatched,
+            CallCenterDispatched = callCenterDispatched,
+            DeveloperDispatched = developerDispatched,
         };
+
+        if (developerDispatched && message.ReceiverId.HasValue && message.SenderId.HasValue &&
+            message.ReceiverId != message.SenderId)
+        {
+            var sessionId = RequireTransactionalDispatch<MessageDeveloperRequestedEto>(message, useOutbox);
+            await DistributedEventBus.PublishAsync(
+                new MessageDeveloperRequestedEto(CurrentTenant.Id, message.Id, sessionId, message.SessionSeq),
+                onUnitOfWorkComplete: false, useOutbox: true);
+        }
 
         await DistributedEventBus.PublishAsync(eventData, onUnitOfWorkComplete, useOutbox);
 
         Logger.LogInformation($"{HandlerName} {eventData}");
+    }
+
+    private Guid RequireTransactionalDispatch<TEvent>(Message message, bool useOutbox)
+    {
+        if (!useOutbox || unitOfWorkManager.Current?.Options.IsTransactional != true ||
+            eventBusOptions.Value.Outboxes.Count(box => box.Value.Selector?.Invoke(typeof(TEvent)) ?? true) != 1 ||
+            message.SessionId is not Guid sessionId || message.SessionSeq <= 0)
+        {
+            throw new InvalidOperationException($"{typeof(TEvent).Name} requires a session sequence and a single transactional chat outbox.");
+        }
+
+        return sessionId;
     }
 }

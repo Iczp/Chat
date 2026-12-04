@@ -1,4 +1,5 @@
 ﻿using IczpNet.AbpCommons.Extensions;
+using IczpNet.AbpCommons;
 using IczpNet.Chat.EntityFrameworkCore;
 using IczpNet.Chat.IdentityUsers;
 using IczpNet.Chat.Middlewares;
@@ -6,10 +7,10 @@ using IczpNet.Chat.MessageSections.Messages;
 using IczpNet.Chat.Medias;
 using IczpNet.Chat.Options;
 using IczpNet.Chat.MultiTenancy;
-using IczpNet.RedisDistributedEventBus;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.AspNetCore.Cors;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Http;
@@ -79,7 +80,6 @@ typeof(ChatApplicationModule),
 [DependsOn(typeof(AbpBackgroundJobsModule))]
 [DependsOn(typeof(AbpBlobStoringFileSystemModule))]
 [DependsOn(typeof(AbpBlobStoringMinioModule))]
-[DependsOn(typeof(RedisDistributedEventBusModule))]
 [DependsOn(typeof(ChatBackgroundJobsModule))]
 [DependsOn(typeof(Volo.Abp.DistributedLocking.AbpDistributedLockingModule))]
 public class ChatHttpApiHostModule : AbpModule
@@ -106,6 +106,12 @@ public class ChatHttpApiHostModule : AbpModule
                 provider.GetRequiredService<IConnectionMultiplexer>().GetDatabase()));
         var hostingEnvironment = context.Services.GetHostingEnvironment();
         var configuration = context.Services.GetConfiguration();
+        var durableRealtime = configuration.GetValue<bool>("MessageOptions:DurableRealtimeDispatchEnabled");
+        if (durableRealtime && !configuration.GetValue<bool>("SignalR:RedisBackplane:Enabled"))
+        {
+            throw new System.InvalidOperationException("Durable realtime dispatch requires the SignalR Redis backplane.");
+        }
+        context.Services.AddConfiguredSignalRRedisBackplane(configuration, "chat");
         context.Services.AddHttpClient();
         Configure<IczpNet.Chat.Calls.LiveKitOptions>(configuration.GetSection(IczpNet.Chat.Calls.LiveKitOptions.SectionName));
         Configure<MessageOptions>(options =>
@@ -177,7 +183,15 @@ public class ChatHttpApiHostModule : AbpModule
         PostConfigure<AbpDistributedEventBusOptions>(options =>
         {
             options.Handlers.Remove(typeof(MessageSentDistributedEventHandler));
+            options.Handlers.Remove(typeof(IczpNet.Chat.MessageReports.MessageReportRequestedEventHandler));
+            options.Handlers.Remove(typeof(IczpNet.Chat.AiRuns.MessageAiRequestedEventHandler));
+            if (!durableRealtime)
+            {
+                options.Handlers.Remove(typeof(IczpNet.Chat.DistributedEventHandlers.MessageRealtimeRequestedEventHandler));
+            }
             options.Handlers.Remove(typeof(IczpNet.Chat.CallCenters.CallCenterMessageSentHandler));
+            options.Handlers.Remove(typeof(IczpNet.Chat.CallCenters.MessageCallCenterRequestedEventHandler));
+            options.Handlers.Remove(typeof(IczpNet.Chat.Developers.MessageDeveloperRequestedEventHandler));
             options.Handlers.Remove(typeof(SeedDataByUserCreatedDistributedEventHandler));
         });
 
@@ -511,7 +525,15 @@ public class ChatHttpApiHostModule : AbpModule
         });
         app.UseAuditing();
         app.UseAbpSerilogEnrichers();
-        app.UseConfiguredEndpoints();
+        app.UseConfiguredEndpoints(endpoints => endpoints.MapHealthChecks("/health/recording", new HealthCheckOptions
+        {
+            Predicate = check => check.Name == Calls.CallRecordingHealthCheck.Name,
+            ResponseWriter = (http, report) => http.Response.WriteAsJsonAsync(new
+            {
+                status = report.Entries.TryGetValue(Calls.CallRecordingHealthCheck.Name, out var check)
+                    && check.Data.TryGetValue("status", out var status) ? status : "PolicyUnavailable"
+            }, http.RequestAborted)
+        }));
 
         AsyncHelper.RunSync(async () =>
         {

@@ -68,6 +68,9 @@ public interface IMessageManager
     /// <returns></returns>
     Task<long> GetSessionMessageTotalCountAsync(SessionUnitCacheItem unit, long minMessageId = 0, long maxMessageId = long.MaxValue);
 
+    Task<Message> CreateCallSummaryAsync(SessionUnitCacheItem senderSessionUnit,
+        IczpNet.Chat.Calls.CallContentInfo content, string clientMessageId);
+
     /// <summary>
     /// 创建消息
     /// </summary>

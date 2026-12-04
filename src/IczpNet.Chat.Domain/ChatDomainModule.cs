@@ -1,6 +1,7 @@
 using IczpNet.AbpCommons;
 using IczpNet.AbpTrees;
 using IczpNet.Chat.AiRuns;
+using IczpNet.Chat.Calls;
 using IczpNet.Chat.ChatObjects;
 using IczpNet.Chat.HttpRequests;
 using IczpNet.Chat.ListSets;
@@ -14,6 +15,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Configuration;
 using StackExchange.Redis;
 using System;
+using System.Net.Http;
 using System.Threading.Tasks;
 using Volo.Abp;
 using Volo.Abp.Mapperly;
@@ -26,6 +28,7 @@ using Volo.Abp.Imaging;
 using Volo.Abp.Modularity;
 using Volo.Abp.PermissionManagement.Identity;
 using Volo.Abp.SimpleStateChecking;
+using Volo.Abp.SettingManagement;
 
 namespace IczpNet.Chat;
 
@@ -44,6 +47,7 @@ namespace IczpNet.Chat;
 [DependsOn(typeof(Volo.Abp.DistributedLocking.AbpDistributedLockingAbstractionsModule))]
 
 [DependsOn(typeof(AbpBlobStoringModule))]
+[DependsOn(typeof(AbpSettingManagementDomainModule))]
 //[DependsOn(typeof(AbpBlobStoringMinioModule))] //minio
 [DependsOn(typeof(AbpImagingAbstractionsModule))]
 public class ChatDomainModule : AbpModule
@@ -57,14 +61,21 @@ public class ChatDomainModule : AbpModule
 
 
         context.Services.AddMapperlyObjectMapper<ChatDomainModule>();
+        context.Services.TryAddTransient<IczpNet.Chat.Calls.ILiveKitClient, IczpNet.Chat.Calls.LiveKitHttpClient>();
+        Configure<CallRecordingOptions>(configuration.GetSection(CallRecordingOptions.SectionName));
+        context.Services.AddHttpClient(EgressHealthProbe.ClientName, client => client.MaxResponseContentBufferSize = 16 * 1024)
+            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+        context.Services.AddHealthChecks().AddCheck<CallRecordingHealthCheck>(
+            CallRecordingHealthCheck.Name, tags: [CallRecordingHealthCheck.Tag], timeout: TimeSpan.FromSeconds(15));
 
         context.Services.AddHttpClient(HttpRequest.ClientName);
+        context.Services.AddHttpClient(IczpNet.Chat.Developers.DeveloperJob.DurableHttpClientName).RemoveAllLoggers();
 
         context.Services.AddTransient(typeof(IDistributedCacheListSet<,>), typeof(DistributedCacheListSet<,>));
         context.Services.TryAddSingleton<IBlobDirectUrlProvider, NullBlobDirectUrlProvider>();
 
         //context.Services.ConfigureConventionModuleOptions<ChatDomainModule>();
-        //context.Services.ConfigureByConvention<MessageReportOptions>();
+        Configure<MessageReportOptions>(configuration.GetSection("MessageReport"));
 
 
         Configure<ShortIdOptions>(options =>
@@ -98,6 +109,9 @@ public class ChatDomainModule : AbpModule
         {
             var messages = configuration.GetSection(nameof(MessageOptions));
             options.ChangeSyncEnabled = messages.GetValue(nameof(MessageOptions.ChangeSyncEnabled), options.ChangeSyncEnabled);
+            options.DurableRealtimeDispatchEnabled = messages.GetValue<bool>(nameof(MessageOptions.DurableRealtimeDispatchEnabled));
+            options.DurableCallCenterDispatchEnabled = messages.GetValue<bool>(nameof(MessageOptions.DurableCallCenterDispatchEnabled));
+            options.DurableDeveloperDispatchEnabled = messages.GetValue<bool>(nameof(MessageOptions.DurableDeveloperDispatchEnabled));
             options.ChangeSyncV2Enabled = messages.GetValue(nameof(MessageOptions.ChangeSyncV2Enabled), options.ChangeSyncV2Enabled);
             options.ChangeSyncV2Generation = messages[nameof(MessageOptions.ChangeSyncV2Generation)] ?? options.ChangeSyncV2Generation;
             options.ReadCacheBatchSize = messages.GetValue(nameof(MessageOptions.ReadCacheBatchSize), options.ReadCacheBatchSize);

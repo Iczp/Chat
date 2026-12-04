@@ -355,13 +355,25 @@ public partial class MessageManager(
     }
 
     /// <inheritdoc />
-    public virtual async Task<Message> CreateMessageAsync(
+    public virtual Task<Message> CreateCallSummaryAsync(SessionUnitCacheItem senderSessionUnit,
+        IczpNet.Chat.Calls.CallContentInfo content, string clientMessageId)
+    {
+        ArgumentNullException.ThrowIfNull(content);
+        return CreateIdempotentMessageAsync(senderSessionUnit, null, clientMessageId, null, null, null, content);
+    }
+
+    public virtual Task<Message> CreateMessageAsync(
         SessionUnitCacheItem senderSessionUnit,
         Func<Message, Task<IContentEntity>> action,
         string clientMessageId = null,
         Guid? receiverSessionUnitId = null,
         long? quoteMessageId = null,
-        List<Guid> remindList = null)
+        List<Guid> remindList = null) => CreateIdempotentMessageAsync(senderSessionUnit, action,
+            clientMessageId, receiverSessionUnitId, quoteMessageId, remindList);
+
+    private async Task<Message> CreateIdempotentMessageAsync(SessionUnitCacheItem senderSessionUnit,
+        Func<Message, Task<IContentEntity>> action, string clientMessageId, Guid? receiverSessionUnitId,
+        long? quoteMessageId, List<Guid> remindList, IczpNet.Chat.Calls.CallContentInfo callSummary = null)
     {
         // Hold the existing distributed lock through the independent transaction commit.
         Assert.NotNull(senderSessionUnit, "Sender session unit required.");
@@ -378,18 +390,29 @@ public partial class MessageManager(
         await using var handle = await distributedLock.TryAcquireAsync(lockName, TimeSpan.FromSeconds(10), cancellationToken);
         if (handle == null) throw new Volo.Abp.UserFriendlyException("Message is being processed. Retry with the same ClientMessageId.");
 
-        using var uow = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: true);
-        var existing = await Repository.FindAsync(x => x.SenderSessionUnitId == senderSessionUnit.Id &&
-            x.ClientMessageId == clientMessageId, cancellationToken: cancellationToken);
-        if (existing != null)
+        try
         {
+            using var uow = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: true);
+            var existing = await Repository.FindAsync(x => x.SenderSessionUnitId == senderSessionUnit.Id &&
+                x.ClientMessageId == clientMessageId, cancellationToken: cancellationToken);
+            var message = existing ?? await CreateMessageCoreAsync(senderSessionUnit, action, clientMessageId,
+                receiverSessionUnitId, quoteMessageId, remindList, callSummary: callSummary);
             await uow.CompleteAsync(cancellationToken);
-            return existing;
+            return message;
         }
-        var message = await CreateMessageCoreAsync(senderSessionUnit, action, clientMessageId,
-            receiverSessionUnitId, quoteMessageId, remindList);
-        await uow.CompleteAsync(cancellationToken);
-        return message;
+        catch (Exception exception) when (Repository.IsClientMessageIdConflict(exception))
+        {
+            using var read = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: false);
+            var committed = await Repository.FindAsync(x => x.SenderSessionUnitId == senderSessionUnit.Id &&
+                x.ClientMessageId == clientMessageId, cancellationToken: cancellationToken);
+            if (committed == null)
+            {
+                throw new Volo.Abp.UserFriendlyException("该客户端消息 ID 已使用，请使用新的 ID。");
+            }
+
+            await read.CompleteAsync(cancellationToken);
+            return committed;
+        }
     }
 
     public async Task<Message> CreateRoomCommandInCurrentTransactionAsync(
@@ -425,7 +448,8 @@ public partial class MessageManager(
         Guid? receiverSessionUnitId = null,
         long? quoteMessageId = null,
         List<Guid> remindList = null,
-        bool cleanupOnRollback = false)
+        bool cleanupOnRollback = false,
+        IczpNet.Chat.Calls.CallContentInfo callSummary = null)
     {
 
         Assert.If(!await SettingProvider.IsTrueAsync(ChatSettings.IsMessageSenderEnabled), $"MessageSender main switch is off.");
@@ -442,8 +466,9 @@ public partial class MessageManager(
             && !senderSessionUnit.IsCreator
             && !senderSessionUnit.IsAdmin)
         {
-            var sessionEntity = await SessionRepository.FindAsync(senderSessionUnit.SessionId.Value);
-            if (sessionEntity != null && sessionEntity.IsAllMuted)
+            var sessionIdToCheck = senderSessionUnit.SessionId.Value;
+            if (await SessionRepository.AnyAsync(session => session.Id == sessionIdToCheck && session.IsAllMuted,
+                cancellationToken: cancellationTokenProvider.Token))
             {
                 throw new Volo.Abp.UserFriendlyException("当前群已开启全员禁言");
             }
@@ -510,26 +535,30 @@ public partial class MessageManager(
         }
 
         // message content
-        var messageContent = await action(message);
-
-        Assert.NotNull(messageContent, $"Message content is null");
-
-        if (!message.ForwardMessageId.HasValue)
+        IContentEntity messageContent = null;
+        if (callSummary != null)
         {
-            await PrepareAndValidateAttachmentAsync(senderSessionUnit, messageContent);
-            messageContent.SetOwnerId(senderSessionUnit.OwnerId);
+            var json = System.Text.Json.JsonSerializer.Serialize(callSummary);
+            message.SetMessageType(MessageTypes.Call);
+            message.SetSize(System.Text.Encoding.UTF8.GetByteCount(json));
+            message.SetContentJson(json);
         }
-
-
-        if (messageContent.Id == Guid.Empty)
+        else
         {
-            messageContent.SetId(GuidGenerator.Create());
+            messageContent = await action(message);
+            Assert.NotNull(messageContent, $"Message content is null");
+            if (!message.ForwardMessageId.HasValue)
+            {
+                await PrepareAndValidateAttachmentAsync(senderSessionUnit, messageContent);
+                messageContent.SetOwnerId(senderSessionUnit.OwnerId);
+            }
+            if (messageContent.Id == Guid.Empty)
+            {
+                messageContent.SetId(GuidGenerator.Create());
+            }
+            message.SetMessageContent(messageContent);
+            message.SetContentJson(SerializeContentJsonForStorage(message));
         }
-        message.SetMessageContent(messageContent);
-
-        var contentJson = SerializeContentJsonForStorage(message);
-
-        message.SetContentJson(contentJson);
 
         //设置提醒
         await ApplyRemindIdListAsync(senderSessionUnit, message, remindList);

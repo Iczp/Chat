@@ -7,6 +7,9 @@ public class MessageOptions
 {
     // Enable only after the MessageChange schema has been deployed.
     public bool ChangeSyncEnabled { get; set; }
+    public bool DurableRealtimeDispatchEnabled { get; set; }
+    public bool DurableCallCenterDispatchEnabled { get; set; }
+    public bool DurableDeveloperDispatchEnabled { get; set; }
     // Enable only when every host allocates the latest-state projections.
     public bool ChangeSyncV2Enabled { get; set; }
     public string ChangeSyncV2Generation { get; set; } = "1";

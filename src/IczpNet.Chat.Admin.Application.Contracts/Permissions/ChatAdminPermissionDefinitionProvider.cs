@@ -1,6 +1,7 @@
 using IczpNet.Chat.Localization;
 using Volo.Abp.Authorization.Permissions;
 using Volo.Abp.Localization;
+using Volo.Abp.MultiTenancy;
 
 namespace IczpNet.Chat.Admin.Permissions;
 
@@ -9,6 +10,16 @@ public class ChatAdminPermissionDefinitionProvider : PermissionDefinitionProvide
     public override void Define(IPermissionDefinitionContext context)
     {
         var adminGroup = context.AddGroup(ChatAdminPermissions.GroupName, L("Permission:ChatAdmin"));
+        var callRecording = adminGroup.AddPermission(ChatAdminPermissions.CallRecording.Read,
+            L("Permission:ChatAdmin.CallRecording"), MultiTenancySides.Host);
+        callRecording.AddChild(ChatAdminPermissions.CallRecording.Update,
+            L("Permission:ChatAdmin.CallRecording.Update"), MultiTenancySides.Host);
+        callRecording.AddChild(ChatAdminPermissions.CallRecording.Manage,
+            L("Permission:ChatAdmin.CallRecording.Manage"), MultiTenancySides.Host);
+        callRecording.AddChild(ChatAdminPermissions.CallRecording.Playback,
+            L("Permission:ChatAdmin.CallRecording.Playback"), MultiTenancySides.Host);
+        callRecording.AddChild(ChatAdminPermissions.CallRecording.Share,
+            L("Permission:ChatAdmin.CallRecording.Share"), MultiTenancySides.Host);
 
         var chatObjectsPermission = adminGroup.AddPermission(ChatAdminPermissions.ChatObjects.Default, L("Permission:ChatAdmin.ChatObjects"));
         chatObjectsPermission.AddChild(ChatAdminPermissions.ChatObjects.GetList, L("Permission:ChatAdmin.ChatObjects.GetList"));

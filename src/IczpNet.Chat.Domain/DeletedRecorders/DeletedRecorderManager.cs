@@ -30,6 +30,7 @@ public class DeletedRecorderManager(
 
     protected override async Task ChangeMessageIfNotContainsAsync(SessionUnit sessionUnit, Message message)
     {
+        sessionUnit.Setting?.InvalidateBadgeProjection();
         //message.DeletedCount++;
         message.DeletedCounter ??= new DeletedCounter();
 
@@ -42,6 +43,10 @@ public class DeletedRecorderManager(
 
     protected override async Task ChangeMessagesIfNotContainsAsync(SessionUnit sessionUnit, List<Message> changeMessages)
     {
+        if (changeMessages.Count > 0)
+        {
+            sessionUnit.Setting?.InvalidateBadgeProjection();
+        }
         //foreach (Message message in changeMessages)
         //{
         //    //message.DeletedCount++;

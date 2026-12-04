@@ -3,12 +3,15 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using IczpNet.Chat.Blobs;
+using IczpNet.Chat.SessionUnits;
 using Volo.Abp.Domain.Repositories;
 
 namespace IczpNet.Chat.MessageSections.Messages;
 
 public interface IMessageRepository : IRepository<Message, long>
 {
+    bool IsClientMessageIdConflict(Exception exception);
+
     Task<SessionMessageWindowCacheItem> GetReadWindowAsync(System.Guid sessionId, long minMessageId,
         long maxMessageId, int batchSize, bool isDescending, System.Threading.CancellationToken cancellationToken = default);
 
@@ -17,6 +20,10 @@ public interface IMessageRepository : IRepository<Message, long>
 
     Task<long> CountVisibleAsync(System.Guid sessionUnitId, long? minMessageId, long? maxMessageId,
         System.Threading.CancellationToken cancellationToken = default);
+
+    Task<SessionUnitCounterInfo> GetUnreadCountersAsync(Guid sessionUnitId, long? readMessageId = null,
+        long afterSessionSeq = 0, long? throughSessionSeq = null, CancellationToken cancellationToken = default,
+        bool? isImmersed = null);
 
     Task<bool> CanReadAsync(System.Guid sessionUnitId, long messageId, bool includeReferences = false,
         System.Threading.CancellationToken cancellationToken = default);

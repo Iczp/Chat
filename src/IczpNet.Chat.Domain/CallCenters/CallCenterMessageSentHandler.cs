@@ -12,6 +12,10 @@ public class CallCenterMessageSentHandler(
 {
     public async Task HandleEventAsync(MessageSentEto eventData)
     {
+        if (eventData.CallCenterDispatched)
+        {
+            return;
+        }
         var message = await messages.FindAsync(eventData.Id);
         if (message != null) await callCenter.ProcessMessageAsync(message);
     }

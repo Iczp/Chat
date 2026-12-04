@@ -26,6 +26,7 @@ using IczpNet.Chat.OpenedRecorders;
 using IczpNet.Chat.QrCodes;
 using IczpNet.Chat.ReadedRecorders;
 using IczpNet.Chat.RedEnvelopes;
+using IczpNet.Chat.Repositories;
 using IczpNet.Chat.Security;
 using IczpNet.Chat.Scopeds;
 using IczpNet.Chat.SessionPermissionRoleGrants;
@@ -49,6 +50,7 @@ using System.Linq;
 using System.Reflection;
 using Volo.Abp;
 using Volo.Abp.Domain.Entities;
+using Volo.Abp.EntityFrameworkCore.DistributedEvents;
 using Volo.Abp.EntityFrameworkCore.Modeling;
 
 namespace IczpNet.Chat.EntityFrameworkCore;
@@ -59,6 +61,17 @@ public static class ChatDbContextModelCreatingExtensions
         this ModelBuilder builder)
     {
         Check.NotNull(builder, nameof(builder));
+
+        builder.ConfigureEventOutbox();
+        builder.ConfigureEventInbox();
+        builder.Entity<OutgoingEventRecord>()
+            .ToTable($"{ChatDbProperties.DbTablePrefix}_EventOutbox", ChatDbProperties.DbSchema);
+        builder.Entity<IncomingEventRecord>(inbox =>
+        {
+            inbox.ToTable($"{ChatDbProperties.DbTablePrefix}_EventInbox", ChatDbProperties.DbSchema);
+            inbox.HasIndex(record => record.MessageId).IsUnique();
+            inbox.HasIndex(record => new { record.Status, record.NextRetryTime, record.CreationTime });
+        });
 
         /* Configure all entities here. Example:
 
@@ -83,6 +96,50 @@ public static class ChatDbContextModelCreatingExtensions
 
 
         builder.ConfigEntities<ChatDomainModule>(ChatDbProperties.DbTablePrefix, ChatDbProperties.DbSchema);
+        builder.Entity<IczpNet.Chat.Calls.CallWebhookEvent>(b =>
+        {
+            b.HasIndex(x => new { x.RecordingNextAttemptAtUtc, x.Id })
+                .HasFilter("[RecordingNextAttemptAtUtc] IS NOT NULL");
+        });
+        builder.Entity<IczpNet.Chat.Calls.CallRecording>(b =>
+        {
+            b.Property(x => x.RowVersion).IsRowVersion();
+            b.HasIndex(x => new { x.CallId, x.RoomEpoch, x.RecordingSeq }).IsUnique();
+            b.HasIndex(x => x.EgressId).IsUnique().HasFilter("[EgressId] IS NOT NULL");
+            b.HasIndex(x => new { x.Bucket, x.ObjectKey }).IsUnique();
+            b.HasIndex(x => new { x.NextAttemptAtUtc, x.Id }).HasFilter("[NextAttemptAtUtc] IS NOT NULL");
+            b.HasIndex(x => new { x.Status, x.ExpiresAtUtc, x.Id });
+            b.HasOne<IczpNet.Chat.Calls.CallRecord>().WithMany().HasForeignKey(x => x.CallId).OnDelete(DeleteBehavior.Restrict);
+        });
+        builder.Entity<IczpNet.Chat.Calls.CallRecordingConsent>(b =>
+        {
+            b.HasIndex(x => new { x.CallId, x.RoomEpoch, x.CallParticipantId, x.RequestId }).IsUnique();
+            b.HasIndex(x => new { x.CallId, x.RoomEpoch, x.CallParticipantId, x.DecidedAtUtc });
+            b.HasOne<IczpNet.Chat.Calls.CallParticipant>().WithMany().HasForeignKey(x => x.CallParticipantId).OnDelete(DeleteBehavior.Restrict);
+        });
+        builder.Entity<IczpNet.Chat.Calls.CallRecordingPlaybackGrant>(b =>
+        {
+            b.HasIndex(x => new { x.CallRecordingId, x.IssuedAtUtc });
+            b.HasOne<IczpNet.Chat.Calls.CallRecording>().WithMany().HasForeignKey(x => x.CallRecordingId).OnDelete(DeleteBehavior.Restrict);
+        });
+        builder.Entity<IczpNet.Chat.Calls.CallRecordingShare>(b =>
+        {
+            b.Property(x => x.RowVersion).IsRowVersion();
+            b.HasIndex(x => new { x.SenderUserId, x.RequestId }).IsUnique();
+            b.HasIndex(x => new { x.RecipientSessionUnitId, x.RevokedAtUtc, x.Id });
+            b.HasIndex(x => new { x.CallRecordingId, x.CreatedAtUtc, x.Id });
+            b.HasIndex(x => new { x.NextAttemptAtUtc, x.Id }).HasFilter("[NextAttemptAtUtc] IS NOT NULL");
+            b.HasOne<IczpNet.Chat.Calls.CallRecording>().WithMany().HasForeignKey(x => x.CallRecordingId).OnDelete(DeleteBehavior.Restrict);
+        });
+        builder.Entity<WebhookDeliveryLog>(delivery =>
+        {
+            delivery.ToTable($"{ChatDbProperties.DbTablePrefix}_WebhookDeliveryLog", ChatDbProperties.DbSchema);
+            delivery.ConfigureByConvention();
+            delivery.Property(item => item.DeliveryKey).IsRequired().HasMaxLength(96);
+            delivery.Property(item => item.LastErrorCode).HasMaxLength(64);
+            delivery.HasIndex(item => item.DeliveryKey).IsUnique();
+            delivery.HasIndex(item => new { item.Status, item.NextAttemptAt, item.Id });
+        });
 
         builder.Entity<ScheduledArticleMessage>(b =>
         {
@@ -388,7 +445,11 @@ public static class ChatDbContextModelCreatingExtensions
 
 
         builder.Entity<SessionUnitCounter>(b => { b.HasKey(x => new { x.SessionUnitId }); });
-        builder.Entity<SessionUnitSetting>(b => { b.HasKey(x => new { x.SessionUnitId }); });
+        builder.Entity<SessionUnitSetting>(b =>
+        {
+            b.HasKey(x => new { x.SessionUnitId });
+            b.Property(x => x.CounterVersion).IsConcurrencyToken();
+        });
 
         builder.Entity<SessionUnit>(b =>
         {
@@ -571,6 +632,11 @@ public static class ChatDbContextModelCreatingExtensions
         });
         builder.Entity<Message>(b =>
             {
+            b.HasIndex(message => new { message.SenderSessionUnitId, message.ClientMessageId })
+                .HasDatabaseName(MessageRepository.ClientMessageIdIndexName)
+                .IsUnique()
+                .HasFilter("[SenderSessionUnitId] IS NOT NULL AND [ClientMessageId] IS NOT NULL");
+
                 b.HasIndex(x => new { x.SessionId, x.SessionSeq }).IsUnique().HasFilter(null);
                 b.HasOne<MessageChange>()
                     .WithMany()
@@ -678,8 +744,22 @@ public static class ChatDbContextModelCreatingExtensions
 
         });
 
+        builder.Entity<MessageReportFact>(b =>
+        {
+            b.ToTable($"{ChatDbProperties.DbTablePrefix}_MessageReportFact", ChatDbProperties.DbSchema);
+            b.ConfigureByConvention();
+            b.Property(x => x.Id).ValueGeneratedOnAdd();
+            b.Property(x => x.AppliedBatchId).IsConcurrencyToken();
+            b.HasIndex(x => new { x.MessageId, x.ReportType }).IsUnique();
+            b.HasIndex(x => new { x.AppliedBatchId, x.Id }).HasFilter("[AppliedBatchId] IS NULL");
+            b.HasIndex(x => new { x.ReportType, x.AppliedBatchId, x.DateBucket, x.SessionId, x.MessageType })
+                .HasFilter("[AppliedBatchId] IS NULL");
+        });
+
         builder.Entity<MessageReportDay>(b =>
         {
+            b.Property(x => x.AppliedThroughBatchId).HasDefaultValue(0L).IsConcurrencyToken();
+            b.Property(x => x.Count).IsConcurrencyToken();
             b.HasIndex(x => new { x.SessionId, x.MessageType }).IsUnique(false);
             b.HasIndex(x => new { x.SessionId, x.DateBucket, x.MessageType }).IsUnique(true);
             b.HasIndex(x => x.SessionId);
@@ -688,6 +768,8 @@ public static class ChatDbContextModelCreatingExtensions
         });
         builder.Entity<MessageReportMonth>(b =>
         {
+            b.Property(x => x.AppliedThroughBatchId).HasDefaultValue(0L).IsConcurrencyToken();
+            b.Property(x => x.Count).IsConcurrencyToken();
             b.HasIndex(x => new { x.SessionId, x.MessageType }).IsUnique(false);
             b.HasIndex(x => new { x.SessionId, x.DateBucket, x.MessageType }).IsUnique(true);
             b.HasIndex(x => x.SessionId);
@@ -696,6 +778,8 @@ public static class ChatDbContextModelCreatingExtensions
         });
         builder.Entity<MessageReportHour>(b =>
         {
+            b.Property(x => x.AppliedThroughBatchId).HasDefaultValue(0L).IsConcurrencyToken();
+            b.Property(x => x.Count).IsConcurrencyToken();
             b.HasIndex(x => new { x.SessionId, x.MessageType }).IsUnique(false);
             b.HasIndex(x => new { x.SessionId, x.DateBucket, x.MessageType }).IsUnique(true);
             b.HasIndex(x => x.SessionId);

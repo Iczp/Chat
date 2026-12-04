@@ -9,6 +9,7 @@ using StackExchange.Redis;
 using Volo.Abp.Caching;
 using Volo.Abp.DependencyInjection;
 using Volo.Abp.DistributedLocking;
+using Volo.Abp.Timing;
 using Xunit;
 
 namespace IczpNet.Chat.SessionUnits;
@@ -36,6 +37,9 @@ public class DirtyRecovery_Tests
         distributedLock.TryAcquireAsync(Arg.Any<string>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
             .Returns(Substitute.For<IAbpDistributedLockHandle>());
         lazy.LazyGetRequiredService<IAbpDistributedLock>().Returns(distributedLock);
+        var clock = Substitute.For<IClock>();
+        clock.Now.Returns(new DateTime(2026, 11, 29, 0, 0, 0, DateTimeKind.Utc));
+        lazy.LazyGetRequiredService<IClock>().Returns(clock);
         return new SessionUnitCacheManager { LazyServiceProvider = lazy };
     }
 
