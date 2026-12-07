@@ -1039,15 +1039,18 @@ public class CallSessionManager(
     private static long EpochMilliseconds(DateTime utc) =>
         new DateTimeOffset(DateTime.SpecifyKind(utc, DateTimeKind.Utc)).ToUnixTimeMilliseconds();
 
-    public async Task SettleCallEndedInTransactionAsync(Guid callId, CallEndReason reason, CancellationToken cancellationToken = default, Guid? actorUnitId = null)
+    public async Task SettleCallEndedInTransactionAsync(Guid callId, CallEndReason reason, CancellationToken cancellationToken = default, Guid? actorUnitId = null, bool requireExpiredDirectRinging = false)
     {
         var now = clock.Now;
         string roomToClose = null;
 
-        using (var uow = unitOfWorkManager.Begin(requiresNew: true, isTransactional: true))
+        using (var uow = unitOfWorkManager.Begin(requiresNew: true, isTransactional: true,
+                   isolationLevel: requireExpiredDirectRinging ? IsolationLevel.Serializable : null))
         {
             var record = await callRecordRepository.GetAsync(callId, cancellationToken: cancellationToken);
             if (record.State == CallSessionState.Ended) return;
+            if (requireExpiredDirectRinging && (record.CallMode != CallMode.Direct ||
+                record.State != CallSessionState.Ringing || record.RingExpireAt > now)) return;
 
             record.State = CallSessionState.Ended;
             record.EndReason = reason;

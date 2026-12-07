@@ -59,9 +59,10 @@ public class CallCompensationWorker : AsyncPeriodicBackgroundWorkerBase
         {
             var participants = await participantRepo.GetListAsync(x => x.CallId == call.Id && x.IsActiveBusy);
             if (call.CallMode == Enums.CallMode.Direct && call.State == Enums.CallSessionState.Ringing
-                && participants.Any(p => p.Status == Enums.CallParticipantStatus.Invited && p.RingExpireAt <= utcNow))
+                && call.RingExpireAt <= utcNow)
             {
-                await callManager.SettleCallEndedInTransactionAsync(call.Id, Enums.CallEndReason.Timeout);
+                await callManager.SettleCallEndedInTransactionAsync(call.Id, Enums.CallEndReason.Timeout,
+                    workerContext.CancellationToken, requireExpiredDirectRinging: true);
                 continue;
             }
 
