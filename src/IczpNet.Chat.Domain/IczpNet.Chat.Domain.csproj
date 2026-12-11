@@ -78,6 +78,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\IczpNet.Chat.LicenseNative\VendorPublicKey.g.cs" Link="Licenses\VendorPublicKey.g.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Folder Include="Commands\" />
     <Folder Include="ShortIds\" />
   </ItemGroup>

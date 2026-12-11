@@ -54,8 +54,28 @@ public static class Program
 
     private static int RunKeyGen(Dictionary<string, string> opts)
     {
-        var outKeyPath = GetRequired(opts, "out-key");
-        opts.TryGetValue("update-native", out var nativePath);
+        var keysDir = ResolveKeysDirectory();
+        var outKeyPath = opts.TryGetValue("out-key", out var okp) && !string.IsNullOrWhiteSpace(okp)
+            ? okp
+            : Path.Combine(keysDir, "prod.private.json");
+
+        string? nativePath = null;
+        if (opts.TryGetValue("update-native", out var np) && !string.IsNullOrWhiteSpace(np))
+        {
+            nativePath = np;
+        }
+        else
+        {
+            var repoRoot = TryFindRepoRoot();
+            if (repoRoot != null)
+            {
+                var candidate = Path.Combine(repoRoot, "src", "IczpNet.Chat.LicenseNative", "VendorPublicKey.g.cs");
+                if (Directory.Exists(Path.GetDirectoryName(candidate)))
+                {
+                    nativePath = candidate;
+                }
+            }
+        }
 
         using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var p = ecdsa.ExportParameters(includePrivateParameters: true);
@@ -133,8 +153,15 @@ public static class Program
     {
         var keyPath = opts.TryGetValue("private-key", out var kp) && !string.IsNullOrWhiteSpace(kp)
             ? kp
-            : Environment.GetEnvironmentVariable("ICZP_LICENSE_PRIVATE_KEY")
-              ?? Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "keys", "dev-vendor.private.json");
+            : Environment.GetEnvironmentVariable("ICZP_LICENSE_PRIVATE_KEY");
+
+        if (string.IsNullOrWhiteSpace(keyPath))
+        {
+            var keysDir = ResolveKeysDirectory();
+            var prodKey = Path.Combine(keysDir, "prod.private.json");
+            var devKey = Path.Combine(keysDir, "dev-vendor.private.json");
+            keyPath = File.Exists(prodKey) ? prodKey : devKey;
+        }
 
         if (!File.Exists(keyPath))
         {
@@ -491,6 +518,33 @@ public static class Program
         return dict;
     }
 
+    private static string? TryFindRepoRoot()
+    {
+        foreach (var start in new[] { Directory.GetCurrentDirectory(), AppContext.BaseDirectory })
+        {
+            var dir = new DirectoryInfo(start);
+            while (dir != null)
+            {
+                if (File.Exists(Path.Combine(dir.FullName, "IczpNet.Chat.sln")))
+                {
+                    return dir.FullName;
+                }
+                dir = dir.Parent;
+            }
+        }
+        return null;
+    }
+
+    private static string ResolveKeysDirectory()
+    {
+        var repoRoot = TryFindRepoRoot();
+        if (repoRoot != null)
+        {
+            return Path.Combine(repoRoot, "tools", "IczpNet.LicenseGenerator", "keys");
+        }
+        return Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "keys"));
+    }
+
     private static string GetRequired(Dictionary<string, string> opts, string key)
     {
         if (!opts.TryGetValue(key, out var val) || string.IsNullOrWhiteSpace(val))
@@ -512,8 +566,8 @@ public static class Program
             IczpNet.LicenseGenerator - Offline Private Deployment License CLI
 
             Commands:
-              keygen   Generate a new ECDSA P-256 signing keypair & optionally update NativeAOT public key
-                       --out-key <path> [--update-native <VendorPublicKey.g.cs>]
+              keygen   Generate a new ECDSA P-256 signing keypair & update NativeAOT public key
+                       [--out-key <keys/prod.private.json>] [--update-native <VendorPublicKey.g.cs>]
 
               issue    Sign and issue a .lic file for a customer
                        --customer <name> [--csr <ICZPCSR1...>] [--days 30 | --expires-at <ISO-UTC>]

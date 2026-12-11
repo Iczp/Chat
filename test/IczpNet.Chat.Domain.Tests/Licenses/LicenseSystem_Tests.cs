@@ -46,7 +46,14 @@ public class LicenseSystem_Tests
     }
 
     private const string PreSignedCiFixtureToken =
-        "ICZP1.eyJsaWNlbnNlSWQiOiJMSUMtQ0ktRklYVFVSRSIsInNlcXVlbmNlIjoxLCJjdXN0b21lciI6IkNJIEZpeHR1cmUgQ29ycCIsImVkaXRpb24iOiJUcmlhbCIsImlzc3VlZEF0IjoiMjAyNi0wMS0wMVQwMDowMDowMCswMDowMCIsImV4cGlyZXNBdCI6IjIwOTktMDEtMDFUMDA6MDA6MDArMDA6MDAiLCJncmFjZURheXMiOjMsImJpbmRpbmciOnsibW9kZSI6Ik5vbmUifSwicXVvdGFzIjp7Im1heFVzZXJzIjo1MCwibWF4U2hvcFdhaXRlcnMiOjEwLCJtYXhPbmxpbmVVc2VycyI6MjAsIm1heERldmljZXNQZXJVc2VyIjozLCJtYXhPbmxpbmVDb25uZWN0aW9ucyI6NjAsIm1heFJvYm90cyI6NSwiYWxsb3dBbm9ueW1vdXNDdXN0b21lciI6ZmFsc2V9LCJmZWF0dXJlcyI6WyJDaGF0LkNvcmUiLCJDaGF0LkFpIiwiQ2hhdC5TaG9wIiwiQ2hhdC5DYWxsIiwiQ2hhdC5XYWxsZXQiXX0.AaxIFeJr4BNwcHqP92CQ5GkXdAhtHyN5lSa36646Ha_VpGZnusKBwEMm4CNzIFCXGvpMTfz3wEBqhwEnAXp01Q";
+        "ICZP1.eyJsaWNlbnNlSWQiOiJMSUMtQ0ktRklYVFVSRSIsInNlcXVlbmNlIjoxLCJjdXN0b21lciI6IkNJIEZpeHR1cmUgQ29ycCIsImVkaXRpb24iOiJUcmlhbCIsImlzc3VlZEF0IjoiMjAyNi0wMS0wMVQwMDowMDowMCswMDowMCIsImV4cGlyZXNBdCI6IjIwOTktMDEtMDFUMDA6MDA6MDArMDA6MDAiLCJncmFjZURheXMiOjMsImJpbmRpbmciOnsibW9kZSI6Ik5vbmUifSwicXVvdGFzIjp7Im1heFVzZXJzIjo1MCwibWF4U2hvcFdhaXRlcnMiOjEwLCJtYXhPbmxpbmVVc2VycyI6MjAsIm1heERldmljZXNQZXJVc2VyIjozLCJtYXhPbmxpbmVDb25uZWN0aW9ucyI6NjAsIm1heFJvYm90cyI6NSwiYWxsb3dBbm9ueW1vdXNDdXN0b21lciI6ZmFsc2V9LCJmZWF0dXJlcyI6WyJDaGF0LkNvcmUiLCJDaGF0LkFpIiwiQ2hhdC5TaG9wIiwiQ2hhdC5DYWxsIiwiQ2hhdC5XYWxsZXQiXX0.06M0v_GiKPEEJxgbzcEqXlZanikHQVflkdOs2UiIlSknTrZL5xrGGhp-FNPx-RyvELZmgd3BJsrUzSmtMuu4Dg";
+
+    private static string ResolveTestPrivateKeyPath()
+    {
+        var keysDir = Path.Combine(GetRepoRoot(), "tools", "IczpNet.LicenseGenerator", "keys");
+        var prodKey = Path.Combine(keysDir, "prod.private.json");
+        return File.Exists(prodKey) ? prodKey : Path.Combine(keysDir, "dev-vendor.private.json");
+    }
 
     private static string GetCompiledNativeDllPath()
     {
@@ -55,7 +62,7 @@ public class LicenseSystem_Tests
 
     private static string IssueTestToken(LicensePayload payload)
     {
-        var keyPath = Path.Combine(GetRepoRoot(), "tools", "IczpNet.LicenseGenerator", "keys", "dev-vendor.private.json");
+        var keyPath = ResolveTestPrivateKeyPath();
         using var keyDoc = JsonDocument.Parse(File.ReadAllText(keyPath, Encoding.UTF8));
         var root = keyDoc.RootElement;
         var qx = Convert.FromBase64String(root.GetProperty("qx").GetString()!);
@@ -86,7 +93,7 @@ public class LicenseSystem_Tests
     {
         var nativeDll = GetCompiledNativeDllPath();
         var hasNativeDll = File.Exists(nativeDll);
-        var keyPath = Path.Combine(GetRepoRoot(), "tools", "IczpNet.LicenseGenerator", "keys", "dev-vendor.private.json");
+        var keyPath = ResolveTestPrivateKeyPath();
         var hasDevPrivateKey = File.Exists(keyPath);
 
         var opts = Microsoft.Extensions.Options.Options.Create(new LicenseOptions
@@ -141,7 +148,7 @@ public class LicenseSystem_Tests
     [Fact]
     public async Task Csr_HostAndDb_Binding_Sequence_AntiReplay_Expiration_GraceReadOnly_And_ClockRollback()
     {
-        var keyPath = Path.Combine(GetRepoRoot(), "tools", "IczpNet.LicenseGenerator", "keys", "dev-vendor.private.json");
+        var keyPath = ResolveTestPrivateKeyPath();
         if (!File.Exists(keyPath))
         {
             return;

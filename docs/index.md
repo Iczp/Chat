@@ -2,6 +2,7 @@
 
 1. 数据结构
 2. [在线状态](./online.md)
+3. [Docker 私有化授权与正式发版操作指引](./LICENSE-DELIVERY-GUIDE.md)
 
 
 

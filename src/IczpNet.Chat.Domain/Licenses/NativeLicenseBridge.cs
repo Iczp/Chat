@@ -56,39 +56,6 @@ public class NativeLicenseBridge : INativeLicenseBridge, ISingletonDependency
     private FnComputeHwmMac _fnComputeHwmMac;
     private bool _initialized;
 
-    // Matching fallback public key & pepper used ONLY in unsealed non-container local dev/test when RequireNativeVerifier is false.
-    private static ReadOnlySpan<byte> FallbackMask =>
-    [
-        0xCD, 0xC5, 0x0E, 0x21, 0xDC, 0x13, 0x99, 0xC4,
-        0xA0, 0x83, 0xC9, 0xC7, 0x01, 0xE7, 0x55, 0x03,
-        0xED, 0x8D, 0x76, 0xEA, 0x0E, 0x1B, 0x1F, 0x01,
-        0x9C, 0x31, 0xA1, 0x45, 0xD2, 0xC8, 0x12, 0x90
-    ];
-
-    private static ReadOnlySpan<byte> FallbackQxMasked =>
-    [
-        0x60, 0x03, 0x91, 0xA7, 0xB3, 0x83, 0x33, 0x28,
-        0x9E, 0x6B, 0xF1, 0x94, 0xC2, 0xD3, 0xC7, 0xD2,
-        0xC7, 0x01, 0xD5, 0xEE, 0xE8, 0xA7, 0x72, 0x76,
-        0xC7, 0x33, 0xF5, 0x29, 0x92, 0x06, 0xD9, 0xD4
-    ];
-
-    private static ReadOnlySpan<byte> FallbackQyMasked =>
-    [
-        0xF7, 0xDA, 0x8E, 0x2B, 0xA2, 0x1B, 0x04, 0xFF,
-        0x69, 0xCB, 0x90, 0x23, 0x8F, 0x9E, 0x38, 0xDB,
-        0x51, 0x0F, 0x67, 0x81, 0xA0, 0xD2, 0x97, 0xE3,
-        0xCD, 0x11, 0x08, 0x41, 0xDC, 0x1B, 0x42, 0x57
-    ];
-
-    private static ReadOnlySpan<byte> FallbackPepperMasked =>
-    [
-        0xC3, 0x78, 0x84, 0x90, 0x99, 0x7F, 0x8D, 0x09,
-        0x4E, 0x24, 0xDE, 0xDF, 0x70, 0x11, 0xD9, 0x6B,
-        0x22, 0x9F, 0x24, 0x9E, 0x54, 0x18, 0x05, 0xC3,
-        0x11, 0x4D, 0x36, 0xEB, 0x3E, 0xB4, 0xF3, 0x41
-    ];
-
     public NativeLicenseBridge(
         IOptions<LicenseOptions> options,
         IHostEnvironment hostEnvironment = null,
@@ -264,7 +231,7 @@ public class NativeLicenseBridge : INativeLicenseBridge, ISingletonDependency
             throw new InvalidOperationException("NativeAOT license verifier library is required for High-Water Mark MAC computation.");
         }
 
-        var pepper = Unmask(FallbackPepperMasked, FallbackMask);
+        var pepper = Unmask(IczpNet.Chat.LicenseNative.VendorPublicKey.PepperMasked, IczpNet.Chat.LicenseNative.VendorPublicKey.Mask);
         try
         {
             using var hmac = new HMACSHA256(pepper);
@@ -394,8 +361,8 @@ public class NativeLicenseBridge : INativeLicenseBridge, ISingletonDependency
         }
 
         var signedBytes = Encoding.ASCII.GetBytes(cleaned.Substring(0, secondDot));
-        var qx = Unmask(FallbackQxMasked, FallbackMask);
-        var qy = Unmask(FallbackQyMasked, FallbackMask);
+        var qx = Unmask(IczpNet.Chat.LicenseNative.VendorPublicKey.QxMasked, IczpNet.Chat.LicenseNative.VendorPublicKey.Mask);
+        var qy = Unmask(IczpNet.Chat.LicenseNative.VendorPublicKey.QyMasked, IczpNet.Chat.LicenseNative.VendorPublicKey.Mask);
         try
         {
             using var ecdsa = ECDsa.Create(new ECParameters
