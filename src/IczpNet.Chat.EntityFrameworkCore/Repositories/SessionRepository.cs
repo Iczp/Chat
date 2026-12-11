@@ -1,6 +1,10 @@
 ﻿using IczpNet.Chat.EntityFrameworkCore;
 using IczpNet.Chat.Sessions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage;
+using Volo.Abp.Data;
+using Volo.Abp;
 using System;
 using System.Linq;
 using System.Threading;
@@ -41,28 +45,58 @@ public class SessionRepository(IDbContextProvider<ChatDbContext> dbContextProvid
             throw new InvalidOperationException("A tracked session has an uncommitted sequence change.");
         }
 
-        // 1. 原子递增当前 Session 的消息序号
-        var affected = await _dbContext.Session
-            .Where(x => x.Id == sessionId)
-            .ExecuteUpdateAsync(
-                setters => setters.SetProperty(
-                    x => x.LastMessageSeq,
-                    x => x.LastMessageSeq + 1),
-                cancellationToken);
-
-        if (affected != 1)
+        long sessionSeq;
+        if (_dbContext.Database.IsSqlServer())
         {
-            throw new Exception($"不存在Session Id:{sessionId}");
+            var entity = _dbContext.Model.FindEntityType(typeof(Session))!;
+            var sql = _dbContext.GetService<ISqlGenerationHelper>();
+            var table = sql.DelimitIdentifier(entity.GetTableName()!, entity.GetSchema());
+            await using var command = _dbContext.Database.GetDbConnection().CreateCommand();
+            command.Transaction = _dbContext.Database.CurrentTransaction.GetDbTransaction();
+            command.CommandTimeout = _dbContext.Database.GetCommandTimeout() ?? command.CommandTimeout;
+            command.CommandText = $"""
+                UPDATE {table}
+                SET [LastMessageSeq] = [LastMessageSeq] + 1
+                OUTPUT INSERTED.[LastMessageSeq]
+                WHERE [Id] = @id AND (@includeDeleted = 1 OR [IsDeleted] = 0)
+                """;
+            var id = command.CreateParameter();
+            id.ParameterName = "@id";
+            id.Value = sessionId;
+            command.Parameters.Add(id);
+            var includeDeleted = command.CreateParameter();
+            includeDeleted.ParameterName = "@includeDeleted";
+            includeDeleted.Value = !DataFilter.IsEnabled<ISoftDelete>();
+            command.Parameters.Add(includeDeleted);
+            sessionSeq = await command.ExecuteScalarAsync(cancellationToken) is long next
+                ? next
+                : throw new InvalidOperationException($"Session {sessionId} was not found.");
+        }
+        else
+        {
+            // 1. 原子递增当前 Session 的消息序号
+            var affected = await _dbContext.Session
+                .Where(x => x.Id == sessionId)
+                .ExecuteUpdateAsync(
+                    setters => setters.SetProperty(
+                        x => x.LastMessageSeq,
+                        x => x.LastMessageSeq + 1),
+                    cancellationToken);
+
+            if (affected != 1)
+            {
+                throw new Exception($"不存在Session Id:{sessionId}");
+            }
+
+            // 2. 读取刚才分配到的序号
+            sessionSeq = await _dbContext.Session
+                .AsNoTracking()
+                .Where(x => x.Id == sessionId)
+                .Select(x => x.LastMessageSeq)
+                .SingleAsync(cancellationToken);
         }
 
-        // 2. 读取刚才分配到的序号
-        var sessionSeq = await _dbContext.Session
-            .AsNoTracking()
-            .Where(x => x.Id == sessionId)
-            .Select(x => x.LastMessageSeq)
-            .SingleAsync(cancellationToken);
-
-        // ExecuteUpdate bypasses the tracker. Keep a tracked Session from writing an old value later.
+        // The SQL update bypasses the tracker. Keep a tracked Session from writing an old value later.
         foreach (var entry in trackedSessions)
         {
             var property = entry.Property(x => x.LastMessageSeq);
@@ -70,7 +104,7 @@ public class SessionRepository(IDbContextProvider<ChatDbContext> dbContextProvid
             property.OriginalValue = sessionSeq;
             property.IsModified = false;
         }
-        
+
         return sessionSeq;
     }
 }

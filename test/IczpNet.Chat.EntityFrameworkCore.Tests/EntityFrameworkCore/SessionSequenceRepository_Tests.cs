@@ -47,6 +47,22 @@ public class SessionSequenceRepository_Tests : ChatTestBase<MessageQueryReviewTe
     }
 
     [Fact]
+    public async Task Repeated_allocations_return_strictly_increasing_sequences()
+    {
+        await WithUnitOfWorkAsync(new AbpUnitOfWorkOptions { IsTransactional = true }, async () =>
+        {
+            var db = await ServiceProvider.GetRequiredService<IDbContextProvider<ChatDbContext>>().GetDbContextAsync();
+            var session = new Session(Guid.NewGuid(), Guid.NewGuid().ToString(), default(Channels));
+            db.Set<Session>().Add(session);
+            await db.SaveChangesAsync();
+            var repository = ServiceProvider.GetRequiredService<ISessionRepository>();
+            Assert.Equal(1L, await repository.UpdateLastMessageSeqAsync(session.Id));
+            Assert.Equal(2L, await repository.UpdateLastMessageSeqAsync(session.Id));
+            Assert.Equal(2L, session.LastMessageSeq);
+        });
+    }
+
+    [Fact]
     public async Task Allocation_updates_tracked_session_without_losing_other_changes()
     {
         await WithUnitOfWorkAsync(new AbpUnitOfWorkOptions { IsTransactional = true }, async () =>
