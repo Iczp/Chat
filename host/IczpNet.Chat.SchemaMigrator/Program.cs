@@ -10,6 +10,7 @@ public static class Program
 {
     public static async Task<int> Main(string[] args)
     {
+        if (args.Contains("--provision-group-6019")) return await GroupProvisionCommand.RunAsync(args);
         if (args.Contains("--backfill-message-session-seq")) return await MessageSessionSeqBackfill.RunAsync(args);
         if (args.Contains("--audit-legacy-public-blobs")) return await LegacyPublicBlobAuditCommand.RunAsync(args);
         if(args.Contains("--import-devices") || args.Contains("--import-app-versions"))return await DeviceImportCommand.RunAsync(args);
