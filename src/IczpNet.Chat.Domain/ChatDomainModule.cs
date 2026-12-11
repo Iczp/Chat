@@ -103,6 +103,7 @@ public class ChatDomainModule : AbpModule
         }
 
         Configure<AiRunDispatcherOptions>(configuration.GetSection("AiRunDispatcher"));
+        Configure<LicenseOptions>(configuration.GetSection(LicenseOptions.SectionName));
         Configure<QrCodeOptions>(configuration.GetSection("Chat:QrCodes"));
         Configure<SessionUnitOptions>(configuration.GetSection("Chat:SessionUnits"));
         Configure<MessageOptions>(options =>

@@ -380,6 +380,12 @@ public partial class MessageManager(
         clientMessageId = string.IsNullOrWhiteSpace(clientMessageId) ? UlidGenerator.Generate() : clientMessageId;
         if (clientMessageId.Length > 26)
             throw new Volo.Abp.UserFriendlyException("客户端消息Id最多26个字符。");
+        var licenseQuota = LazyServiceProvider?.LazyGetService<IczpNet.Chat.Licenses.ILicenseQuotaManager>();
+        if (licenseQuota != null)
+        {
+            var requiredFeature = callSummary != null ? IczpNet.Chat.Licenses.LicenseConsts.Features.Call : null;
+            await licenseQuota.EnsureMessageSendAllowedAsync(senderSessionUnit, requiredFeature);
+        }
         var digest = System.Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
             System.Text.Encoding.UTF8.GetBytes(clientMessageId)));
         var lockName = $"Chat:Send:{senderSessionUnit.Id}:{digest}";

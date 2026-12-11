@@ -456,6 +456,10 @@ public class ChatHttpApiHostModule : AbpModule
                             .ToArray()
                     )
                     .WithAbpExposedHeaders()
+                    .WithExposedHeaders(
+                        Licenses.LicenseConsts.HttpHeaderStatus,
+                        Licenses.LicenseConsts.HttpHeaderDaysLeft,
+                        Licenses.LicenseConsts.HttpHeaderReadOnly)
                     .SetIsOriginAllowedToAllowWildcardSubdomains()
                     .AllowAnyHeader()
                     .AllowAnyMethod()
@@ -508,6 +512,7 @@ public class ChatHttpApiHostModule : AbpModule
         app.UseAbpRequestLocalization();
         app.UseAbpTimeZone();
         app.UseAuthorization();
+        app.UseChatLicenseEnforcement();
         app.UseSwagger(x => x.RouteTemplate = "swagger/{documentName}/swagger.json");
         //app.UseSwagger();
         app.UseAbpSwaggerUI(options =>
@@ -541,6 +546,9 @@ public class ChatHttpApiHostModule : AbpModule
             await scope.ServiceProvider
                 .GetRequiredService<Volo.Abp.Data.IDataSeeder>()
                 .SeedAsync(new Volo.Abp.Data.DataSeedContext());
+            await scope.ServiceProvider
+                .GetRequiredService<Licenses.ILicenseStateProvider>()
+                .RefreshAsync(advanceHighWaterMark: true);
         });
     }
 }

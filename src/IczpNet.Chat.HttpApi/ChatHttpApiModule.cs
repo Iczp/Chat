@@ -46,8 +46,20 @@ public class ChatHttpApiModule : AbpModule
                 ChatErrorCodes.TemplateMessages.TemplateDefinitionInvalid, ChatErrorCodes.TemplateMessages.TemplateDataInvalid,
                 ChatErrorCodes.TemplateMessages.TemplatePayloadTooLarge })
                 options.Map(code, System.Net.HttpStatusCode.BadRequest);
+
+            foreach (var code in new[] { ChatErrorCodes.Licenses.Unlicensed, ChatErrorCodes.Licenses.Expired, ChatErrorCodes.Licenses.GraceReadOnly })
+                options.Map(code, System.Net.HttpStatusCode.PaymentRequired);
+            foreach (var code in new[] { ChatErrorCodes.Licenses.InvalidSignature, ChatErrorCodes.Licenses.BindingMismatch,
+                ChatErrorCodes.Licenses.SequenceRollback, ChatErrorCodes.Licenses.ClockTampered, ChatErrorCodes.Licenses.IntegrityTampered,
+                ChatErrorCodes.Licenses.AnonymousNotAllowed, ChatErrorCodes.Licenses.FeatureDisabled })
+                options.Map(code, System.Net.HttpStatusCode.Forbidden);
+            foreach (var code in new[] { ChatErrorCodes.Licenses.MaxUsersExceeded, ChatErrorCodes.Licenses.MaxShopWaitersExceeded,
+                ChatErrorCodes.Licenses.MaxRobotsExceeded, ChatErrorCodes.Licenses.MaxOnlineUsersExceeded,
+                ChatErrorCodes.Licenses.MaxDevicesPerUserExceeded, ChatErrorCodes.Licenses.MaxOnlineConnectionsExceeded })
+                options.Map(code, System.Net.HttpStatusCode.TooManyRequests);
         });
         context.Services.AddTransient<DeviceSessionHubFilter>();
+        context.Services.AddHostedService<Middlewares.LicenseHeartbeatHostedService>();
         Configure<HubOptions<ChatHub>>(options => options.AddFilter<DeviceSessionHubFilter>());
         Configure<AbpLocalizationOptions>(options =>
         {

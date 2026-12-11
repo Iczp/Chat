@@ -36,4 +36,24 @@ public static class ChatErrorCodes
         public const string TemplateDataInvalid = "Chat:Template:DataInvalid";
         public const string TemplatePayloadTooLarge = "Chat:Template:PayloadTooLarge";
     }
+
+    public static class Licenses
+    {
+        public const string Unlicensed = "Chat:License:0001";
+        public const string InvalidSignature = "Chat:License:0002";
+        public const string BindingMismatch = "Chat:License:0003";
+        public const string SequenceRollback = "Chat:License:0004";
+        public const string ClockTampered = "Chat:License:0005";
+        public const string IntegrityTampered = "Chat:License:0006";
+        public const string Expired = "Chat:License:0007";
+        public const string GraceReadOnly = "Chat:License:0008";
+        public const string MaxUsersExceeded = "Chat:License:0009";
+        public const string MaxShopWaitersExceeded = "Chat:License:0010";
+        public const string MaxRobotsExceeded = "Chat:License:0011";
+        public const string AnonymousNotAllowed = "Chat:License:0012";
+        public const string MaxOnlineUsersExceeded = "Chat:License:0013";
+        public const string MaxDevicesPerUserExceeded = "Chat:License:0014";
+        public const string MaxOnlineConnectionsExceeded = "Chat:License:0015";
+        public const string FeatureDisabled = "Chat:License:0016";
+    }
 }

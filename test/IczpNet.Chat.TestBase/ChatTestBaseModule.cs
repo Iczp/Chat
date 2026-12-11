@@ -25,6 +25,11 @@ public class ChatTestBaseModule : AbpModule
         {
             opt.AllowInsecureDefaultSigningKey = true;
         });
+        Configure<IczpNet.Chat.Options.LicenseOptions>(opt =>
+        {
+            opt.EnforcementEnabled = false;
+            opt.RequireNativeVerifier = false;
+        });
     }
 
     public override void OnApplicationInitialization(ApplicationInitializationContext context)

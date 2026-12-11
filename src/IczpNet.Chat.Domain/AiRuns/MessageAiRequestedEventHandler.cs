@@ -18,6 +18,12 @@ public class MessageAiRequestedEventHandler(
 {
     public virtual async Task HandleEventAsync(MessageAiRequestedEto request)
     {
+        var licenseQuota = LazyServiceProvider?.LazyGetService<IczpNet.Chat.Licenses.ILicenseQuotaManager>();
+        if (licenseQuota != null && !licenseQuota.IsFeatureAllowed(IczpNet.Chat.Licenses.LicenseConsts.Features.Ai))
+        {
+            return;
+        }
+
         using var tenant = CurrentTenant.Change(request.TenantId);
         using var unitOfWork = unitOfWorkManager.Begin(isTransactional: true);
         if (unitOfWorkManager.Current?.Options.IsTransactional != true)

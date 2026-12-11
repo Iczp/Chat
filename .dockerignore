@@ -90,3 +90,9 @@ database/
 
 # 忽略许可证文件（如果您不希望将其包含在镜像中）
 LICENSE
+
+# 严禁任何发证私钥或客户授权文件进入 Docker 构建上下文
+**/*.private.json
+**/keys/
+*.lic
+license/

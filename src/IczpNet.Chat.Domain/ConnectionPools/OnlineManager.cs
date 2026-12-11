@@ -412,6 +412,15 @@ public class OnlineManager : RedisService, IOnlineManager//, IHostedService
         // User: update 
         ExpireIf(connectionPool.UserId.HasValue, () => UserConnKey(connectionPool.UserId.Value), batch: batch);
 
+        if (connectionPool.UserId.HasValue)
+        {
+            var licenseQuota = LazyServiceProvider?.LazyGetService<IczpNet.Chat.Licenses.ILicenseQuotaManager>();
+            if (licenseQuota != null)
+            {
+                await licenseQuota.RenewOnlineSlotAsync(connectionPool.UserId.Value, connectionId, token);
+            }
+        }
+
         // App
         ExpireIf(!string.IsNullOrWhiteSpace(connectionPool.AppId), () => AppSetKey(connectionPool.AppId), batch: batch);
 

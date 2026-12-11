@@ -73,6 +73,19 @@ public class ChatObjectManager(IChatObjectRepository repository) : TreeManager<C
 
     protected override async Task CheckExistsByCreateAsync(ChatObject inputEntity)
     {
+        var licenseQuota = LazyServiceProvider?.LazyGetService<IczpNet.Chat.Licenses.ILicenseQuotaManager>();
+        if (licenseQuota != null && !inputEntity.IsStatic)
+        {
+            if (inputEntity.IsEnabled)
+            {
+                await licenseQuota.EnsureChatObjectQuotaAsync(inputEntity.ObjectType, inputEntity.AppUserId, inputEntity.IsStatic);
+            }
+            else
+            {
+                await licenseQuota.EnsureWritableAsync();
+            }
+        }
+
         Assert.If(await Repository.AnyAsync(x => x.Name == inputEntity.Name), $"Already exists Name:{inputEntity.Name}");
 
         Assert.If(!inputEntity.Code.IsNullOrEmpty() && await Repository.AnyAsync(x => x.Code == inputEntity.Code), $"Already exists CodeConnectionId:{inputEntity.Code}");
@@ -559,8 +572,25 @@ public class ChatObjectManager(IChatObjectRepository repository) : TreeManager<C
             throw new BusinessException("ChatAdmin:CannotDisableStaticChatObject", "系统固有聊天对象不允许停用。");
         }
 
+        var wasEnabled = entity.IsEnabled;
+        var licenseQuota = LazyServiceProvider?.LazyGetService<IczpNet.Chat.Licenses.ILicenseQuotaManager>();
+        if (licenseQuota != null && !wasEnabled && isEnabled)
+        {
+            await licenseQuota.EnsureChatObjectQuotaAsync(entity.ObjectType, entity.AppUserId, entity.IsStatic, updatingEntityId: entity.Id);
+        }
+        else if (licenseQuota != null && wasEnabled != isEnabled)
+        {
+            await licenseQuota.EnsureWritableAsync();
+        }
+
         entity.SetIsEnabled(isEnabled);
         await base.UpdateAsync(entity, entity.ParentId, isUnique: false);
+
+        if (licenseQuota != null && wasEnabled && !isEnabled)
+        {
+            await licenseQuota.RecordSeatDisabledAsync(entity.Id, entity.ObjectType, entity.IsStatic);
+        }
+
         return await GetAdminDetailAsync(id, cancellationToken);
     }
 
@@ -646,6 +676,18 @@ public class ChatObjectManager(IChatObjectRepository repository) : TreeManager<C
             throw new BusinessException("ChatAdmin:CannotDeleteStaticChatObject", "系统内置聊天对象不允许删除。");
         }
 
+        var licenseQuota = LazyServiceProvider?.LazyGetService<IczpNet.Chat.Licenses.ILicenseQuotaManager>();
+        if (licenseQuota != null)
+        {
+            await licenseQuota.EnsureWritableAsync();
+        }
+
+        var wasEnabled = entity.IsEnabled;
         await Repository.DeleteAsync(entity, autoSave: true, cancellationToken: cancellationToken);
+
+        if (licenseQuota != null && wasEnabled)
+        {
+            await licenseQuota.RecordSeatDisabledAsync(entity.Id, entity.ObjectType, entity.IsStatic);
+        }
     }
 }

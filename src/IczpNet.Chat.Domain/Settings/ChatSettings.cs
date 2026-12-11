@@ -12,6 +12,12 @@ public static class ChatSettings
     public const string CallRecordingMaxDurationSeconds = $"{GroupName}:{nameof(CallRecordingMaxDurationSeconds)}";
     public const string CallRecordingRetentionDays = $"{GroupName}:{nameof(CallRecordingRetentionDays)}";
 
+    public const string LicenseInstallationId = $"{GroupName}:{nameof(LicenseInstallationId)}";
+    public const string LicenseTokenPart1 = $"{GroupName}:{nameof(LicenseTokenPart1)}";
+    public const string LicenseTokenPart2 = $"{GroupName}:{nameof(LicenseTokenPart2)}";
+    public const string LicenseMaxSequence = $"{GroupName}:{nameof(LicenseMaxSequence)}";
+    public const string LicenseHighWaterMark = $"{GroupName}:{nameof(LicenseHighWaterMark)}";
+
     /* Add constants for setting names. Example:
      * public const string MySettingName = GroupName + ".MySettingName";
      */

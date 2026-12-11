@@ -97,5 +97,7 @@ public class CommandConsts
     public const string CallRoomRotated = "call.room_rotated@rtc";
     public const string CallRecordingChanged = "call.recording_changed@rtc";
     public const string CallEnded = "call.ended@rtc";
+    public const string LicenseRejected = "rejected@license";
+    public const string LicenseWarning = "warning@license";
 
 }

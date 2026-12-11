@@ -162,6 +162,10 @@ public class ChatAdminPermissionDefinitionProvider : PermissionDefinitionProvide
         sessionAnnouncementsPermission.AddChild(ChatAdminPermissions.SessionAnnouncements.GetDetail, L("Permission:ChatAdmin.SessionAnnouncements.GetDetail"));
         sessionAnnouncementsPermission.AddChild(ChatAdminPermissions.SessionAnnouncements.Update, L("Permission:ChatAdmin.SessionAnnouncements.Update"));
         sessionAnnouncementsPermission.AddChild(ChatAdminPermissions.SessionAnnouncements.Pin, L("Permission:ChatAdmin.SessionAnnouncements.Pin"));
+
+        var licensesPermission = adminGroup.AddPermission(ChatAdminPermissions.Licenses.Default, L("Permission:ChatAdmin.Licenses"), MultiTenancySides.Host);
+        licensesPermission.AddChild(ChatAdminPermissions.Licenses.GetStatus, L("Permission:ChatAdmin.Licenses.GetStatus"), MultiTenancySides.Host);
+        licensesPermission.AddChild(ChatAdminPermissions.Licenses.Activate, L("Permission:ChatAdmin.Licenses.Activate"), MultiTenancySides.Host);
     }
 
     private static LocalizableString L(string name)

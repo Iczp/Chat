@@ -227,4 +227,11 @@ public static class ChatAdminPermissions
         public const string Update = Default + ".Update";
         public const string Pin = Default + ".Pin";
     }
+
+    public static class Licenses
+    {
+        public const string Default = GroupName + ".Licenses";
+        public const string GetStatus = Default + ".GetStatus";
+        public const string Activate = Default + ".Activate";
+    }
 }

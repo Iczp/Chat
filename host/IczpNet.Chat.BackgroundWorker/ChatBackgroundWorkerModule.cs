@@ -53,6 +53,11 @@ public class ChatBackgroundWorkerModule : AbpModule
 
     public override async System.Threading.Tasks.Task OnPostApplicationInitializationAsync(ApplicationInitializationContext context)
     {
+        await context.ServiceProvider
+            .GetRequiredService<IczpNet.Chat.Licenses.ILicenseStateProvider>()
+            .RefreshAsync(advanceHighWaterMark: true);
+        await context.AddBackgroundWorkerAsync<IczpNet.Chat.Licenses.LicenseMonitorWorker>();
+
         if (context.ServiceProvider.GetRequiredService<IConfiguration>()
             .GetValue<bool>("MessageOptions:DurableDeveloperDispatchEnabled"))
         {
@@ -119,6 +124,7 @@ public class ChatBackgroundWorkerModule : AbpModule
         PostConfigure<AbpDistributedEventBusOptions>(options =>
         {
             options.Handlers.Clear();
+            options.Handlers.Add(typeof(IczpNet.Chat.Licenses.LicenseChangedDistributedEventHandler));
             options.Handlers.Add(typeof(MessageSentDistributedEventHandler));
             options.Handlers.Add(typeof(IczpNet.Chat.CallCenters.CallCenterMessageSentHandler));
             options.Handlers.Add(typeof(SeedDataByUserCreatedDistributedEventHandler));

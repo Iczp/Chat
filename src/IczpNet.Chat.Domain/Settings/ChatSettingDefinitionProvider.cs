@@ -22,7 +22,12 @@ public class ChatSettingDefinitionProvider : SettingDefinitionProvider
             ChatSettings.CallRecordingMode,
             ChatSettings.CallRecordingTrigger,
             ChatSettings.CallRecordingMaxDurationSeconds,
-            ChatSettings.CallRecordingRetentionDays
+            ChatSettings.CallRecordingRetentionDays,
+            ChatSettings.LicenseInstallationId,
+            ChatSettings.LicenseTokenPart1,
+            ChatSettings.LicenseTokenPart2,
+            ChatSettings.LicenseMaxSequence,
+            ChatSettings.LicenseHighWaterMark
         })
         {
             context.Add(new SettingDefinition(name, displayName: L(name))

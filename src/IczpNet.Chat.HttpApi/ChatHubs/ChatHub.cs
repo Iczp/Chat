@@ -50,6 +50,8 @@ public class ChatHub(
     public ICallerContextManager HubCallerContextManager { get; } = hubCallerContextManager;
     public IConnectionPoolManager ConnectionPoolManager { get; } = connectionPoolManager;
     protected ILocalEventBus LocalEventBus => LazyServiceProvider.LazyGetRequiredService<ILocalEventBus>();
+    protected Licenses.ILicenseStateProvider LicenseStateProvider => LazyServiceProvider.LazyGetRequiredService<Licenses.ILicenseStateProvider>();
+    protected Licenses.ILicenseQuotaManager LicenseQuotaManager => LazyServiceProvider.LazyGetRequiredService<Licenses.ILicenseQuotaManager>();
 
 
     protected override async Task<ConnectedEto> BuildInfoAsync()
@@ -77,6 +79,42 @@ public class ChatHub(
                 return;
             }
 
+            var isAdmin = LicenseQuotaManager.IsAdminBypass(CurrentUser);
+            var admission = await LicenseQuotaManager.TryAcquireOnlineSlotAsync(
+                CurrentUser.Id.Value,
+                Context.ConnectionId,
+                isAdmin,
+                Context.ConnectionAborted);
+
+            if (!admission.Allowed)
+            {
+                Logger.LogWarning(
+                    "[OnConnectedAsync] Rejected by license/quota: UserId={UserId}, ConnId={ConnId}, Reason={Reason}, ErrorCode={ErrorCode}",
+                    CurrentUser.Id,
+                    Context.ConnectionId,
+                    admission.Reason,
+                    admission.ErrorCode);
+
+                await Clients.Caller.ReceivedMessage(new CommandPayload
+                {
+                    AppUserId = CurrentUser.Id,
+                    Command = CommandConsts.LicenseRejected,
+                    Payload = new
+                    {
+                        reason = admission.Reason.ToString(),
+                        errorCode = admission.ErrorCode,
+                        message = admission.Message,
+                        currentOnlineUsers = admission.CurrentOnlineUsers,
+                        maxOnlineUsers = admission.MaxOnlineUsers,
+                        maxDevicesPerUser = admission.MaxDevicesPerUser,
+                        stopAutoReconnect = true
+                    }
+                });
+
+                Context.Abort();
+                return;
+            }
+
             var connectedEto = await BuildInfoAsync();
 
             Logger.LogInformation($"[OnConnectedAsync] connectedEto= {connectedEto}");
@@ -95,6 +133,25 @@ public class ChatHub(
                 Command = CommandConsts.Welcome,
                 Payload = connectedEto,
             });
+
+            var licenseSnap = LicenseStateProvider.GetSnapshot();
+            if (licenseSnap.EnforcementEnabled &&
+                licenseSnap.Status is Licenses.LicenseStatus.ExpiringSoon or Licenses.LicenseStatus.GraceReadOnly)
+            {
+                await Clients.Caller.ReceivedMessage(new CommandPayload
+                {
+                    AppUserId = CurrentUser.Id,
+                    Command = CommandConsts.LicenseWarning,
+                    Payload = new
+                    {
+                        status = licenseSnap.Status.ToString(),
+                        isReadOnly = licenseSnap.IsReadOnlyGrace,
+                        daysLeft = licenseSnap.DaysLeft,
+                        graceDaysLeft = licenseSnap.GraceDaysLeft,
+                        expiresAt = licenseSnap.Payload?.ExpiresAt
+                    }
+                });
+            }
 
             // 发布事件
             await LocalEventBus.PublishAsync(connectedEto, onUnitOfWorkComplete: false);
@@ -147,6 +204,11 @@ public class ChatHub(
             }
             finally
             {
+                var releaseUserId = CurrentUser.Id ?? connection?.UserId;
+                if (releaseUserId.HasValue)
+                {
+                    await LicenseQuotaManager.ReleaseOnlineSlotAsync(releaseUserId.Value, connectionId);
+                }
                 await ConnectionPoolManager.DisconnectedAsync(connectionId, cancellationToken);
                 await OnlineManager.DisconnectedAsync(connectionId);
                 await LocalEventBus.PublishAsync(disconnectedEto, onUnitOfWorkComplete: false);
@@ -174,6 +236,25 @@ public class ChatHub(
     {
         Logger.LogInformation($"Heartbeat:{ticks}");
 
+        var licenseSnap = LicenseStateProvider.GetSnapshot();
+        if (licenseSnap.EnforcementEnabled && !licenseSnap.IsOperational && !LicenseQuotaManager.IsAdminBypass(CurrentUser))
+        {
+            await Clients.Caller.ReceivedMessage(new CommandPayload
+            {
+                AppUserId = CurrentUser.Id,
+                Command = CommandConsts.LicenseRejected,
+                Payload = new
+                {
+                    reason = licenseSnap.Status.ToString(),
+                    errorCode = licenseSnap.ErrorCode ?? ChatErrorCodes.Licenses.Expired,
+                    message = "系统授权已到期，连接已断开，请联系管理员续期。",
+                    stopAutoReconnect = true
+                }
+            });
+            Context.Abort();
+            return ticks;
+        }
+
         var connection = await ConnectionPoolManager.UpdateActiveTimeAsync(Context.ConnectionId);
 
         if (connection != null)
@@ -183,6 +264,10 @@ public class ChatHub(
         }
 
         await OnlineManager.UpdateActiveTimeAsync(Context.ConnectionId);
+        if (CurrentUser.Id.HasValue)
+        {
+            await LicenseQuotaManager.RenewOnlineSlotAsync(CurrentUser.Id.Value, Context.ConnectionId);
+        }
 
         return ticks;
     }
@@ -190,6 +275,11 @@ public class ChatHub(
     public async Task SendTypingAsync(Guid sessionId, Guid senderSessionUnitId, string senderName, bool isTyping)
     {
         if (!CurrentUser.Id.HasValue || senderSessionUnitId == Guid.Empty)
+        {
+            return;
+        }
+
+        if (!LicenseStateProvider.GetSnapshot().IsWritable)
         {
             return;
         }

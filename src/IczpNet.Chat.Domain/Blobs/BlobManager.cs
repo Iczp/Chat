@@ -66,6 +66,12 @@ public class BlobManager(
 
     public virtual async Task<Blob> CreateAsync(Blob blob)
     {
+        var licenseQuota = LazyServiceProvider?.LazyGetService<IczpNet.Chat.Licenses.ILicenseQuotaManager>();
+        if (licenseQuota != null)
+        {
+            await licenseQuota.EnsureWritableAsync();
+        }
+
         if (blob.StorageObjectId.HasValue)
         {
             var sharedInfo = (await BlobObjectRepository.GetQueryableAsync())
