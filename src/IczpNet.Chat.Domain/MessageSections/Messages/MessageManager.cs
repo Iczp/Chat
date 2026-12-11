@@ -574,18 +574,24 @@ public partial class MessageManager(
 
         //message.SetSessionUnitCount(sessionUnitCount);
 
+        var preparationMs = sw.ElapsedMilliseconds;
+
         // Allocate as late as possible to avoid holding the session row lock during validation.
         var sessionSeq = await SessionRepository.UpdateLastMessageSeqAsync(sessionId, cancellationTokenProvider.Token);
         message.SetSessionSeq(sessionSeq);
+        var sequenceEndMs = sw.ElapsedMilliseconds;
 
         if (cleanupOnRollback)
             await MessageCacheManager.PrepareRoomMessageWriteAsync(sessionId);
+
+        var beforeInsertMs = sw.ElapsedMilliseconds;
 
         // Save
         message = message.ForwardMessageId.HasValue
             ? await Repository.InsertForwardedMessageAsync(message, messageContent, cancellationTokenProvider.Token)
             : await Repository.InsertAsync(message, autoSave: true);
 
+        var insertEndMs = sw.ElapsedMilliseconds;
         await BindAttachmentsAfterInsertAsync(message, messageContent);
 
         if (cleanupOnRollback)
@@ -611,11 +617,13 @@ public partial class MessageManager(
         }
 
         // 缓存消息
+        var beforeCacheMs = sw.ElapsedMilliseconds;
         await SetCacheAsync(message, senderSessionUnit, hideErrors: cleanupOnRollback ? false : null);
 
         // update Session LastMessage
         await SessionUnitCacheManager.UpdateLastMessageAsync(senderSessionUnit, message);
 
+        var cacheEndMs = sw.ElapsedMilliseconds;
         await SessionRepository.UpdateLastMessageIdAsync(sessionId, message.Id);
 
         // update SessionUnitSetting LastSendMessageId
@@ -662,7 +670,11 @@ public partial class MessageManager(
         //    await SessionUnitManager.IncremenetAsync(sessionUnitIncrementJobArgs);
         //}
 
-        Logger.LogInformation("CreateMessageAsync {Elapsed}", sw.Elapsed);
+        Logger.LogInformation(
+            "CreateMessageAsync MessageId={MessageId} TotalMs={TotalMs} PrepareMs={PrepareMs} SequenceMs={SequenceMs} CachePrepareMs={CachePrepareMs} InsertMs={InsertMs} AttachmentsMs={AttachmentsMs} CacheWriteMs={CacheWriteMs} FinalUpdatesMs={FinalUpdatesMs}",
+            message.Id, sw.ElapsedMilliseconds, preparationMs, sequenceEndMs - preparationMs,
+            beforeInsertMs - sequenceEndMs, insertEndMs - beforeInsertMs, beforeCacheMs - insertEndMs,
+            cacheEndMs - beforeCacheMs, sw.ElapsedMilliseconds - cacheEndMs);
 
         return message;
     }
