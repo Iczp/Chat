@@ -119,9 +119,10 @@ namespace IczpNet.Chat.ListSets
                 var results = keyArray.Select(k => new KeyValuePair<TKey, IEnumerable<TListItem>>(k, map.ContainsKey(k) ? map[k] : Enumerable.Empty<TListItem>())).ToArray();
                 return results;
             }
-            catch
+            catch (NotSupportedException)
             {
-                // Fallback: individual gets (preserve order)
+                // Only fall back when bulk reads are unsupported. Retrying a
+                // timeout or cancellation once per key amplifies an outage.
                 var keyList = keys.ToArray();
                 var results = new KeyValuePair<TKey, IEnumerable<TListItem>>[keyList.Length];
                 for (int i = 0; i < keyList.Length; i++)
