@@ -574,6 +574,11 @@ public partial class MessageManager(
 
         //message.SetSessionUnitCount(sessionUnitCount);
 
+        // Resolve the sender projection before taking the session row lock.
+        // It depends on the already authorized session unit, not the message ID.
+        var senderSnapshot = message.SenderSessionUnit == null && message.SenderSessionUnitId.HasValue
+            ? await SessionUnitManager.MapToSenderAsync(senderSessionUnit)
+            : null;
         var preparationMs = sw.ElapsedMilliseconds;
 
         // Allocate as late as possible to avoid holding the session row lock during validation.
@@ -618,7 +623,8 @@ public partial class MessageManager(
 
         // 缓存消息
         var beforeCacheMs = sw.ElapsedMilliseconds;
-        await SetCacheAsync(message, senderSessionUnit, hideErrors: cleanupOnRollback ? false : null);
+        await SetCacheInternalAsync(message, senderSessionUnit, senderSnapshot, null,
+            cleanupOnRollback ? false : null, false, cancellationTokenProvider.Token);
 
         // update Session LastMessage
         await SessionUnitCacheManager.UpdateLastMessageAsync(senderSessionUnit, message);
@@ -1075,7 +1081,17 @@ public partial class MessageManager(
         DistributedCacheEntryOptions options = null,
         bool? hideErrors = null,
         bool considerUow = false,
-        CancellationToken token = default)
+        CancellationToken token = default) =>
+        await SetCacheInternalAsync(message, senderSessionUnit, null, options, hideErrors, considerUow, token);
+
+    private async Task<MessageCacheItem> SetCacheInternalAsync(
+        Message message,
+        SessionUnitCacheItem senderSessionUnit,
+        SessionUnitSenderInfo senderSnapshot,
+        DistributedCacheEntryOptions options,
+        bool? hideErrors,
+        bool considerUow,
+        CancellationToken token)
     {
         await SessionMaxMessageIdCache.SetAsync(new SessionMaxMessageIdCacheKey(message.SessionId.Value),
             new SessionMaxMessageIdCacheItem { MaxMessageId = message.Id }, hideErrors: hideErrors);
@@ -1087,7 +1103,7 @@ public partial class MessageManager(
         {
             senderSessionUnit ??= await SessionUnitManager.GetCacheAsync(message.SenderSessionUnitId.Value);
             //messageInfo.SenderSessionUnit = ObjectMapper.Map<SessionUnit, SessionUnitSenderInfo>(senderSessionUnit);
-            messageInfo.SenderSessionUnit = await SessionUnitManager.MapToSenderAsync(senderSessionUnit);
+            messageInfo.SenderSessionUnit = senderSnapshot ?? await SessionUnitManager.MapToSenderAsync(senderSessionUnit);
         }
 
         messageInfo.Content ??= message.GetContentDto();
