@@ -401,31 +401,14 @@ public partial class MessageManager(
             using var uow = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: true);
             var existing = await Repository.FindAsync(x => x.SenderSessionUnitId == senderSessionUnit.Id &&
                 x.ClientMessageId == clientMessageId, cancellationToken: cancellationToken);
-            var sendClock = System.Diagnostics.Stopwatch.StartNew();
-            long? sequenceReturnedMs = null;
-            long? committedMs = null;
-            if (existing == null)
-            {
-                // Register before the core adds its own completion callbacks.
-                uow.OnCompleted(() =>
-                {
-                    committedMs = sendClock.ElapsedMilliseconds;
-                    return Task.CompletedTask;
-                });
-            }
-
             var message = existing ?? await CreateMessageCoreAsync(senderSessionUnit, action, clientMessageId,
-                receiverSessionUnitId, quoteMessageId, remindList, callSummary: callSummary,
-                onSequenceAllocated: () => sequenceReturnedMs = sendClock.ElapsedMilliseconds);
-            var completeStartedMs = sendClock.ElapsedMilliseconds;
-            cancellationToken.ThrowIfCancellationRequested();
-            await uow.CompleteAsync(cancellationToken);
-            if (sequenceReturnedMs is long allocated && committedMs is long committed)
+                receiverSessionUnitId, quoteMessageId, remindList, callSummary: callSummary, batchUnit: uow);
+            // A follower only owns its original read-only checks. The batch leader
+            // already completed the write transaction before waking followers.
+            if (!uow.IsCompleted)
             {
-                Logger.LogInformation(
-                    "Send transaction MessageId={MessageId} SequenceToCompleteMs={SequenceToCompleteMs} CompleteToCommittedCallbackMs={CompleteToCommittedCallbackMs} SequenceToCommittedCallbackMs={SequenceToCommittedCallbackMs} AfterCommittedCallbackMs={AfterCommittedCallbackMs}",
-                    message.Id, completeStartedMs - allocated, committed - completeStartedMs,
-                    committed - allocated, sendClock.ElapsedMilliseconds - committed);
+                cancellationToken.ThrowIfCancellationRequested();
+                await uow.CompleteAsync(cancellationToken);
             }
             return message;
         }
@@ -479,7 +462,7 @@ public partial class MessageManager(
         List<Guid> remindList = null,
         bool cleanupOnRollback = false,
         IczpNet.Chat.Calls.CallContentInfo callSummary = null,
-        Action onSequenceAllocated = null)
+        IUnitOfWork batchUnit = null)
     {
 
         Assert.If(!await SettingProvider.IsTrueAsync(ChatSettings.IsMessageSenderEnabled), $"MessageSender main switch is off.");
@@ -526,7 +509,7 @@ public partial class MessageManager(
         }
 
 
-        var message = new Message(senderSessionUnit)
+        var message = new Message(senderSessionUnit, CurrentUser?.Id)
         {
             CreationTime = Clock.Now,
             ClientMessageId = clientMessageId,
@@ -611,112 +594,20 @@ public partial class MessageManager(
             : null;
         var preparationMs = sw.ElapsedMilliseconds;
 
-        // Allocate as late as possible to avoid holding the session row lock during validation.
-        var sessionSeq = await SessionRepository.UpdateLastMessageSeqAsync(sessionId, cancellationTokenProvider.Token);
-        onSequenceAllocated?.Invoke();
-        message.SetSessionSeq(sessionSeq);
-        var sequenceEndMs = sw.ElapsedMilliseconds;
+        var pending = new PendingMessage(message, messageContent, senderSessionUnit, senderSnapshot,
+            cancellationTokenProvider.Token, preparationMs);
 
-        if (cleanupOnRollback)
-            await MessageCacheManager.PrepareRoomMessageWriteAsync(sessionId);
-
-        var beforeInsertMs = sw.ElapsedMilliseconds;
-
-        // Save
-        message = message.ForwardMessageId.HasValue
-            ? await Repository.InsertForwardedMessageAsync(message, messageContent, cancellationTokenProvider.Token)
-            : await Repository.InsertAsync(message, autoSave: true);
-
-        var insertEndMs = sw.ElapsedMilliseconds;
-        await BindAttachmentsAfterInsertAsync(message, messageContent);
-
-        // Finish fallible SQL writes before publishing the message to Redis.
-        var beforeUpdatesMs = sw.ElapsedMilliseconds;
-        await SessionRepository.UpdateLastMessageIdAsync(sessionId, message.Id);
-
-        // update SessionUnitSetting LastSendMessageId
-        await SessionUnitSettingRepository.UpdateLastSendMessageAsync(senderSessionUnit.Id, message.Id, message.CreationTime);
-
-        //更新引用次数
-        await UpdateQuoteCountAsync(message.QuotePath);
-
-        ////更新转发次数
-        await UpdateForwardCountAsync(message.ForwardPath);
-
-        cancellationTokenProvider.Token.ThrowIfCancellationRequested();
-        var transaction = UnitOfWorkManager.Current;
-        if (transaction?.Options.IsTransactional == true)
+        // A caller-owned transaction, a reference to an existing entity or a blob
+        // binding must remain in the originating unit of work.
+        if (batchUnit != null && !message.ForwardMessageId.HasValue &&
+            messageContent is not HistoryContent && CollectAttachmentBlobIds(messageContent).Count == 0)
         {
-            var rollbackMessageId = message.Id;
-            transaction.Failed += (_, _) =>
-            {
-                if (transaction.IsCompleted) return;
-                try
-                {
-                    // Request cancellation can itself be the cause of rollback.
-                    using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                    Task.WhenAll(
-                        MessageCache.RemoveAsync(new MessageCacheKey(rollbackMessageId), hideErrors: false, considerUow: false, token: cleanup.Token),
-                        SessionMaxMessageIdCache.RemoveAsync(new SessionMaxMessageIdCacheKey(sessionId), hideErrors: false, considerUow: false, token: cleanup.Token),
-                        SessionUnitCacheManager.RemoveSessionMessageAsync(sessionId, rollbackMessageId))
-                        .GetAwaiter().GetResult();
-                }
-                catch (Exception ex)
-                {
-                    Logger.LogError(ex, "Failed to clean rolled-back message cache {MessageId}", rollbackMessageId);
-                }
-            };
+            await EnqueueMessageAsync(sessionId, pending, batchUnit);
         }
-
-        // 缓存消息
-        var beforeCacheMs = sw.ElapsedMilliseconds;
-        await SetCacheInternalAsync(message, senderSessionUnit, senderSnapshot, null,
-            cleanupOnRollback ? false : null, false, cancellationTokenProvider.Token);
-
-        // update Session LastMessage
-        await SessionUnitCacheManager.UpdateLastMessageAsync(senderSessionUnit, message);
-
-        var cacheEndMs = sw.ElapsedMilliseconds;
-        // 发出事件 (移动到本地事伯 MessageCreated)
-        //await PublishDistributedEventAsync(message, message.ForwardMessageId.HasValue ? Command.Forward : Command.Created);
-
-        ////以下可能导致锁表
-        //await SessionUnitManager.UpdateLastMessageIdAsync(senderSessionUnit.MessageId, message.MessageId);
-
-        //await CurrentUnitOfWork.SaveChangesAsync();
-
-        //var isPrivateMessage = message.IsPrivateMessage();
-        //// Args
-        //var sessionUnitIncrementJobArgs = new SessionUnitIncrementJobArgs()
-        //{
-        //    SessionId = message.SessionId.Value,
-        //    SenderSessionUnitId = message.SenderSessionUnitId.Value,
-        //    RemindSessionUnitIdList = message.MessageReminderList.Select(x => x.SessionUnitId).ToList(),
-        //    PrivateBadgeSessionUnitIdList = isPrivateMessage ? [message.ReceiverSessionUnitId.Value] : [],
-        //    FollowingSessionUnitIdList = !isPrivateMessage ? await FollowManager.GetFollowerIdListAsync(message.SenderSessionUnitId.Value) : [],
-        //    LastMessageId = message.MessageId,
-        //    IsRemindAll = message.IsRemindAll,
-        //    MessageCreationTime = message.CreationTime
-        //};
-
-        //Logger.LogInformation($"{nameof(SessionUnitIncrementJobArgs)}:{JsonSerializer.Serialize(sessionUnitIncrementJobArgs)}");
-
-        //if (await ShouldbeBackgroundJobAsync(senderSessionUnit, message))
-        //{
-        //    var jobId = await BackgroundJobManager.EnqueueAsync(sessionUnitIncrementJobArgs);
-        //    Logger.LogInformation($"{nameof(SessionUnitIncrementJobArgs)} backgroupJobId:{jobId}");
-        //}
-        //else
-        //{
-        //    Logger.LogWarning($"BackgroundJobManager.IsAvailable():False");
-        //    await SessionUnitManager.IncremenetAsync(sessionUnitIncrementJobArgs);
-        //}
-
-        Logger.LogInformation(
-            "CreateMessageAsync MessageId={MessageId} TotalMs={TotalMs} PrepareMs={PrepareMs} SequenceMs={SequenceMs} CachePrepareMs={CachePrepareMs} InsertMs={InsertMs} AttachmentsMs={AttachmentsMs} CacheWriteMs={CacheWriteMs} FinalUpdatesMs={FinalUpdatesMs}",
-            message.Id, sw.ElapsedMilliseconds, preparationMs, sequenceEndMs - preparationMs,
-            beforeInsertMs - sequenceEndMs, insertEndMs - beforeInsertMs, beforeUpdatesMs - insertEndMs,
-            cacheEndMs - beforeCacheMs, beforeCacheMs - beforeUpdatesMs);
+        else
+        {
+            await PersistMessagesAsync(sessionId, [pending], batchUnit, cleanupOnRollback);
+        }
 
         return message;
     }
@@ -1120,6 +1011,33 @@ public partial class MessageManager(
         CancellationToken token = default) =>
         await SetCacheInternalAsync(message, senderSessionUnit, null, options, hideErrors, considerUow, token);
 
+    private void RegisterRollbackCleanup(Message message, Guid sessionId)
+    {
+        var transaction = UnitOfWorkManager.Current;
+        if (transaction?.Options.IsTransactional == true)
+        {
+            var rollbackMessageId = message.Id;
+            transaction.Failed += (_, _) =>
+            {
+                if (transaction.IsCompleted) return;
+                try
+                {
+                    // Request cancellation can itself be the cause of rollback.
+                    using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    Task.WhenAll(
+                        MessageCache.RemoveAsync(new MessageCacheKey(rollbackMessageId), hideErrors: false, considerUow: false, token: cleanup.Token),
+                        SessionMaxMessageIdCache.RemoveAsync(new SessionMaxMessageIdCacheKey(sessionId), hideErrors: false, considerUow: false, token: cleanup.Token),
+                        SessionUnitCacheManager.RemoveSessionMessageAsync(sessionId, rollbackMessageId))
+                        .GetAwaiter().GetResult();
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogError(ex, "Failed to clean rolled-back message cache {MessageId}", rollbackMessageId);
+                }
+            };
+        }
+    }
+
     private async Task<MessageCacheItem> SetCacheInternalAsync(
         Message message,
         SessionUnitCacheItem senderSessionUnit,
@@ -1127,7 +1045,7 @@ public partial class MessageManager(
         DistributedCacheEntryOptions options,
         bool? hideErrors,
         bool considerUow,
-        CancellationToken token)
+        CancellationToken token, bool writeMax = true)
     {
         var messageInfo = ObjectMapper.Map<Message, MessageCacheItem>(message);
 
@@ -1144,8 +1062,8 @@ public partial class MessageManager(
         // Both values are ready. Await both writes before publishing the sorted-set entry.
         var slim = messageInfo.ToSlimRedisCopy();
         await Task.WhenAll(
-            SessionMaxMessageIdCache.SetAsync(new SessionMaxMessageIdCacheKey(message.SessionId.Value),
-                new SessionMaxMessageIdCacheItem { MaxMessageId = message.Id }, hideErrors: hideErrors, token: token),
+            writeMax ? SessionMaxMessageIdCache.SetAsync(new SessionMaxMessageIdCacheKey(message.SessionId.Value),
+                new SessionMaxMessageIdCacheItem { MaxMessageId = message.Id }, hideErrors: hideErrors, token: token) : Task.CompletedTask,
             MessageCache.SetAsync(new MessageCacheKey(messageInfo.Id), slim, options ?? CacheOptions, hideErrors, considerUow, token));
 
         return messageInfo;

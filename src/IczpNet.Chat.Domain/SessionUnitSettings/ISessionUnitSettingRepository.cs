@@ -7,4 +7,7 @@ namespace IczpNet.Chat.SessionUnitSettings;
 public interface ISessionUnitSettingRepository : IRepository<SessionUnitSetting>
 {
     Task<int> UpdateLastSendMessageAsync(Guid senderSessionUnitId, long lastSendMessageId, DateTime lastSendTime);
+
+    Task UpdateLastSendsAsync(System.Collections.Generic.IReadOnlyList<(Guid Unit, long Id, DateTime Time)> sends,
+        System.Threading.CancellationToken cancellationToken);
 }

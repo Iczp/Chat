@@ -13,6 +13,34 @@ namespace IczpNet.Chat.EntityFrameworkCore;
 public class SessionSequenceRepository_Tests : ChatTestBase<MessageQueryReviewTestModule>
 {
     [Fact]
+    public async Task Ranges_and_single_writes_share_one_counter_and_rollback_reuses_the_range()
+    {
+        var id = Guid.NewGuid();
+        await WithUnitOfWorkAsync(new AbpUnitOfWorkOptions { IsTransactional = true }, async () =>
+        {
+            var db = await ServiceProvider.GetRequiredService<IDbContextProvider<ChatDbContext>>().GetDbContextAsync();
+            db.Set<Session>().Add(new Session(id, Guid.NewGuid().ToString(), default(Channels)));
+            await db.SaveChangesAsync();
+            var repository = ServiceProvider.GetRequiredService<ISessionRepository>();
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => repository.AllocateMessageRangeAsync(id, 0));
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => repository.AllocateMessageRangeAsync(id, -1));
+            Assert.Equal(4L, await repository.AllocateMessageRangeAsync(id, 4));
+            Assert.Equal(5L, await repository.UpdateLastMessageSeqAsync(id));
+        });
+        using (var scope = ServiceProvider.CreateScope())
+        {
+            var manager = scope.ServiceProvider.GetRequiredService<IUnitOfWorkManager>();
+            using var uow = manager.Begin(new AbpUnitOfWorkOptions { IsTransactional = true }, requiresNew: true);
+            Assert.Equal(69L, await scope.ServiceProvider.GetRequiredService<ISessionRepository>().AllocateMessageRangeAsync(id, 64));
+            await uow.RollbackAsync();
+        }
+        await WithUnitOfWorkAsync(new AbpUnitOfWorkOptions { IsTransactional = true }, async () =>
+        {
+            Assert.Equal(7L, await ServiceProvider.GetRequiredService<ISessionRepository>().AllocateMessageRangeAsync(id, 2));
+        });
+    }
+
+    [Fact]
     public async Task Allocation_rejects_non_transactional_unit_of_work()
     {
         await WithUnitOfWorkAsync(new AbpUnitOfWorkOptions { IsTransactional = false }, async () =>

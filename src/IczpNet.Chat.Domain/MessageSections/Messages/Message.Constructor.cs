@@ -13,6 +13,12 @@ public partial class Message
     public const string Delimiter = "/";
     protected Message() : base() { }
 
+    internal Message(SessionUnitCacheItem sessionUnit, Guid? creatorId) : this(sessionUnit)
+    {
+        // Capture the authenticated actor before a different request saves the batch.
+        CreatorId = creatorId;
+    }
+
     public Message(SessionUnitCacheItem sessionUnit) : base()
     {
         //直接给导航属性赋值,可能导致意外更新实体: SenderSessionUnit

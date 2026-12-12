@@ -16,4 +16,7 @@ public interface ISessionRepository : IRepository<Session, Guid>
     /// <param name="cancellationToken"></param>
     /// <returns></returns>
     Task<long> UpdateLastMessageSeqAsync(Guid sessionId,  CancellationToken cancellationToken = default);
+
+    /// <summary>Reserve a contiguous range and return its inclusive upper bound.</summary>
+    Task<long> AllocateMessageRangeAsync(Guid sessionId, int count, CancellationToken cancellationToken = default);
 }

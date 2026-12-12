@@ -22,6 +22,25 @@ namespace IczpNet.Chat.Repositories;
 
 public class MessageRepository(IDbContextProvider<ChatDbContext> dbContextProvider) : ChatRepositoryBase<Message, long>(dbContextProvider), IMessageRepository
 {
+    public override async Task InsertManyAsync(IEnumerable<Message> entities, bool autoSave = false,
+        CancellationToken cancellationToken = default)
+    {
+        var context = await GetDbContextAsync();
+        // ABP sees the batch leader as CurrentUser. Preserve the original actor on
+        // each new child (content, follower, reminder, counters) before SaveChanges.
+        foreach (var message in entities)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            context.ChangeTracker.TrackGraph(message, node =>
+            {
+                node.Entry.State = EntityState.Added;
+                if (message.CreatorId.HasValue && node.Entry.Metadata.FindProperty("CreatorId")?.ClrType == typeof(Guid?))
+                    node.Entry.Property("CreatorId").CurrentValue ??= message.CreatorId;
+            });
+        }
+        if (autoSave) await context.SaveChangesAsync(cancellationToken);
+    }
+
     internal const string ClientMessageIdIndexName = "UX_Chat_Message_SenderUnit_ClientMsgId";
 
     public bool IsClientMessageIdConflict(Exception exception) =>

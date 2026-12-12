@@ -28,8 +28,12 @@ public class SessionRepository(IDbContextProvider<ChatDbContext> dbContextProvid
             );
     }
 
-    public async Task<long> UpdateLastMessageSeqAsync(Guid sessionId,  CancellationToken cancellationToken = default)
+    public Task<long> UpdateLastMessageSeqAsync(Guid sessionId, CancellationToken cancellationToken = default)
+        => AllocateMessageRangeAsync(sessionId, 1, cancellationToken);
+
+    public async Task<long> AllocateMessageRangeAsync(Guid sessionId, int count, CancellationToken cancellationToken = default)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(count);
         var _dbContext = await GetDbContextAsync();
 
         if (_dbContext.Database.CurrentTransaction == null)
@@ -56,10 +60,14 @@ public class SessionRepository(IDbContextProvider<ChatDbContext> dbContextProvid
             command.CommandTimeout = _dbContext.Database.GetCommandTimeout() ?? command.CommandTimeout;
             command.CommandText = $"""
                 UPDATE {table}
-                SET [LastMessageSeq] = [LastMessageSeq] + 1
+                SET [LastMessageSeq] = [LastMessageSeq] + @count
                 OUTPUT INSERTED.[LastMessageSeq]
                 WHERE [Id] = @id AND (@includeDeleted = 1 OR [IsDeleted] = 0)
                 """;
+            var size = command.CreateParameter();
+            size.ParameterName = "@count";
+            size.Value = count;
+            command.Parameters.Add(size);
             var id = command.CreateParameter();
             id.ParameterName = "@id";
             id.Value = sessionId;
@@ -80,7 +88,7 @@ public class SessionRepository(IDbContextProvider<ChatDbContext> dbContextProvid
                 .ExecuteUpdateAsync(
                     setters => setters.SetProperty(
                         x => x.LastMessageSeq,
-                        x => x.LastMessageSeq + 1),
+                        x => x.LastMessageSeq + count),
                     cancellationToken);
 
             if (affected != 1)
