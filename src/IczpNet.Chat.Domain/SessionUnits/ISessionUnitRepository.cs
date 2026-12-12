@@ -1,4 +1,5 @@
-﻿using System.Threading.Tasks;
+﻿using System.Threading;
+using System.Threading.Tasks;
 using System;
 using Volo.Abp.Domain.Repositories;
 using System.Collections.Generic;
@@ -7,6 +8,10 @@ namespace IczpNet.Chat.SessionUnits;
 
 public interface ISessionUnitRepository : IRepository<SessionUnit, Guid>
 {
+
+    Task LockForReadReceiptAsync(Guid id, CancellationToken cancellationToken = default);
+
+    bool IsDeadlock(Exception exception);
 
     //Task<int> BatchUpdateLastMessageIdAsync(Guid sessionId, long lastMessageId, List<Guid> sessionUnitIdList = null);
 

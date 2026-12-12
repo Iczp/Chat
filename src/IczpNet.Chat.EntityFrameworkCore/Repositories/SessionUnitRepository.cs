@@ -13,6 +13,9 @@ using System.Linq;
 using System.Linq.Dynamic.Core;
 using System.Linq.Expressions;
 using System.Text;
+using System.Threading;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage;
 using System.Threading.Tasks;
 using Volo.Abp.EntityFrameworkCore;
 using Volo.Abp.Uow;
@@ -21,6 +24,29 @@ namespace IczpNet.Chat.Repositories;
 
 public class SessionUnitRepository(IDbContextProvider<ChatDbContext> dbContextProvider) : ChatRepositoryBase<SessionUnit, Guid>(dbContextProvider), ISessionUnitRepository
 {
+    public async Task LockForReadReceiptAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        var context = await GetDbContextAsync();
+        if (!context.Database.IsSqlServer()) return;
+        if (context.Database.CurrentTransaction == null)
+            throw new InvalidOperationException("Read receipt locking requires an active transaction.");
+
+        // Acquire X directly. An update lock could deadlock on conversion against
+        // the shared lock held by the counter flush MERGE under repeatable read.
+        var entity = context.Model.FindEntityType(typeof(SessionUnit))!;
+        var table = context.GetService<ISqlGenerationHelper>()
+            .DelimitIdentifier(entity.GetTableName()!, entity.GetSchema());
+        var sql = $"SELECT [Id] FROM {table} WITH (XLOCK, ROWLOCK) WHERE [Id] = {{0}}";
+        await context.Database.ExecuteSqlRawAsync(sql, new object[] { id }, cancellationToken);
+    }
+
+    public bool IsDeadlock(Exception exception)
+    {
+        for (var error = exception; error != null; error = error.InnerException)
+            if (error is SqlException { Number: 1205 }) return true;
+        return false;
+    }
+
     protected virtual async Task<string> GetTableNameAsync(ChatDbContext context, Type typeofEntity)
     {
         return await GetTableNameForEntityAsync(context, typeofEntity);

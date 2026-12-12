@@ -141,23 +141,31 @@ public class SessionUnitSettingAppService(
     [HttpPost]
     public virtual async Task<SessionUnitOwnerDto> SetReadAsync([Required] Guid sessionUnitId, bool isForce = false, long? messageId = null)
     {
-        // Each retry needs a fresh tracked snapshot, including the setting's version.
+        var token = LazyServiceProvider.LazyGetRequiredService<Volo.Abp.Threading.ICancellationTokenProvider>().Token;
+        // Dispose the failed transaction before backing off and reading a fresh version.
         for (var attempt = 1; ; attempt++)
         {
+            if (attempt > 1)
+                await Task.Delay(Random.Shared.Next(5, 20) * (attempt - 1), token);
+
             using var work = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: true);
+            SessionUnitOwnerDto result;
             try
             {
                 var entity = await GetAndCheckPolicyAsync(SetReadedPolicyName, sessionUnitId);
+                await Repository.LockForReadReceiptAsync(sessionUnitId, token);
                 var unit = await SessionUnitManager.SetReadMessageIdAsync(entity, isForce, messageId);
-                var result = await MapToDtoAsync(unit);
-                await work.CompleteAsync();
-                return result;
+                result = await MapToDtoAsync(unit);
+                await work.SaveChangesAsync(token);
             }
-            catch (AbpDbConcurrencyException) when (attempt < 4 && !work.IsCompleted)
+            catch (Exception ex) when (attempt < 4 && (ex is AbpDbConcurrencyException || Repository.IsDeadlock(ex)))
             {
-                await work.RollbackAsync();
-                await Task.Delay(Random.Shared.Next(5, 20) * attempt);
+                continue;
             }
+
+            // A completed transaction or a failing post-commit callback must never be replayed.
+            await work.CompleteAsync(token);
+            return result;
         }
     }
 
