@@ -63,4 +63,20 @@ public class MessageDeliveryOrder_Tests
         await Task.WhenAll(second, third).WaitAsync(TimeSpan.FromSeconds(5));
         order.ShouldBe(new[] { 11, 12, 13 });
     }
+
+    [Fact]
+    public async Task Active_burst_keeps_missing_predecessor_past_quiet_timeout()
+    {
+        var key = (Guid.NewGuid(), Guid.NewGuid());
+        var order = new List<int>();
+        Task Push(int seq) => Deliver(key, seq, () => { order.Add(seq); return Task.CompletedTask; });
+        await Push(21);
+        var third = Push(23);
+        await Task.Delay(6000);
+        var fourth = Push(24);
+        await Task.Delay(6500);
+        var second = Push(22);
+        await Task.WhenAll(second, third, fourth).WaitAsync(TimeSpan.FromSeconds(5));
+        order.ShouldBe(new[] { 21, 22, 23, 24 });
+    }
 }

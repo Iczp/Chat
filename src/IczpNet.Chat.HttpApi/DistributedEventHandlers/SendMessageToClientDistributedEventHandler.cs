@@ -72,6 +72,7 @@ public class SendMessageToClientDistributedEventHandler(
     {
         public long Last;
         public long IdleSince;
+        public long LastArrival;
         public bool Sending;
         public object Gap;
         public SortedDictionary<long, Queue<TaskCompletionSource>> Pending { get; } = [];
@@ -117,6 +118,7 @@ public class SendMessageToClientDistributedEventHandler(
             Sweep();
             if (!Streams.TryGetValue(key, out stream)) Streams[key] = stream = new();
             if (!stream.Pending.TryGetValue(seq, out var queue)) stream.Pending[seq] = queue = new();
+            stream.LastArrival = Environment.TickCount64;
             queue.Enqueue(turn);
             ReleaseNext(stream);
         }
@@ -158,11 +160,27 @@ public class SendMessageToClientDistributedEventHandler(
 
     private static async Task ExpireGapAsync(Stream stream, object gap, int delayMs)
     {
-        await Task.Delay(delayMs).ConfigureAwait(false);
-        lock (Streams)
+        // Badge fan-out can delay a predecessor while later events continue
+        // arriving. Give an active burst 12 s of quiet, capped at 45 s in total.
+        // An unknown initial sequence on a remote host keeps its short bootstrap.
+        var started = Environment.TickCount64;
+        var remaining = delayMs;
+        while (true)
         {
-            if (ReferenceEquals(stream.Gap, gap))
-                ReleaseNext(stream, allowGap: true);
+            await Task.Delay(remaining).ConfigureAwait(false);
+            lock (Streams)
+            {
+                if (!ReferenceEquals(stream.Gap, gap)) return;
+                var now = Environment.TickCount64;
+                var quietLeft = delayMs - (now - stream.LastArrival);
+                var budgetLeft = 45000 - (now - started);
+                if (stream.Last == 0 || quietLeft <= 0 || budgetLeft <= 0)
+                {
+                    ReleaseNext(stream, allowGap: true);
+                    return;
+                }
+                remaining = (int)Math.Min(quietLeft, budgetLeft);
+            }
         }
     }
 }
