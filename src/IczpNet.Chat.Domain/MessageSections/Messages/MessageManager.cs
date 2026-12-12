@@ -401,9 +401,31 @@ public partial class MessageManager(
             using var uow = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: true);
             var existing = await Repository.FindAsync(x => x.SenderSessionUnitId == senderSessionUnit.Id &&
                 x.ClientMessageId == clientMessageId, cancellationToken: cancellationToken);
+            var sendClock = System.Diagnostics.Stopwatch.StartNew();
+            long? sequenceReturnedMs = null;
+            long? committedMs = null;
+            if (existing == null)
+            {
+                // Register before the core adds its own completion callbacks.
+                uow.OnCompleted(() =>
+                {
+                    committedMs = sendClock.ElapsedMilliseconds;
+                    return Task.CompletedTask;
+                });
+            }
+
             var message = existing ?? await CreateMessageCoreAsync(senderSessionUnit, action, clientMessageId,
-                receiverSessionUnitId, quoteMessageId, remindList, callSummary: callSummary);
+                receiverSessionUnitId, quoteMessageId, remindList, callSummary: callSummary,
+                onSequenceAllocated: () => sequenceReturnedMs = sendClock.ElapsedMilliseconds);
+            var completeStartedMs = sendClock.ElapsedMilliseconds;
             await uow.CompleteAsync(cancellationToken);
+            if (sequenceReturnedMs is long allocated && committedMs is long committed)
+            {
+                Logger.LogInformation(
+                    "Send transaction MessageId={MessageId} SequenceToCompleteMs={SequenceToCompleteMs} CompleteToCommittedCallbackMs={CompleteToCommittedCallbackMs} SequenceToCommittedCallbackMs={SequenceToCommittedCallbackMs} AfterCommittedCallbackMs={AfterCommittedCallbackMs}",
+                    message.Id, completeStartedMs - allocated, committed - completeStartedMs,
+                    committed - allocated, sendClock.ElapsedMilliseconds - committed);
+            }
             return message;
         }
         catch (Exception exception) when (Repository.IsClientMessageIdConflict(exception))
@@ -455,7 +477,8 @@ public partial class MessageManager(
         long? quoteMessageId = null,
         List<Guid> remindList = null,
         bool cleanupOnRollback = false,
-        IczpNet.Chat.Calls.CallContentInfo callSummary = null)
+        IczpNet.Chat.Calls.CallContentInfo callSummary = null,
+        Action onSequenceAllocated = null)
     {
 
         Assert.If(!await SettingProvider.IsTrueAsync(ChatSettings.IsMessageSenderEnabled), $"MessageSender main switch is off.");
@@ -589,6 +612,7 @@ public partial class MessageManager(
 
         // Allocate as late as possible to avoid holding the session row lock during validation.
         var sessionSeq = await SessionRepository.UpdateLastMessageSeqAsync(sessionId, cancellationTokenProvider.Token);
+        onSequenceAllocated?.Invoke();
         message.SetSessionSeq(sessionSeq);
         var sequenceEndMs = sw.ElapsedMilliseconds;
 
