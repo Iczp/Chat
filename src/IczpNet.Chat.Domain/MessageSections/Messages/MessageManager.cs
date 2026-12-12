@@ -629,24 +629,39 @@ public partial class MessageManager(
         var insertEndMs = sw.ElapsedMilliseconds;
         await BindAttachmentsAfterInsertAsync(message, messageContent);
 
-        if (cleanupOnRollback)
+        // Finish fallible SQL writes before publishing the message to Redis.
+        var beforeUpdatesMs = sw.ElapsedMilliseconds;
+        await SessionRepository.UpdateLastMessageIdAsync(sessionId, message.Id);
+
+        // update SessionUnitSetting LastSendMessageId
+        await SessionUnitSettingRepository.UpdateLastSendMessageAsync(senderSessionUnit.Id, message.Id, message.CreationTime);
+
+        //更新引用次数
+        await UpdateQuoteCountAsync(message.QuotePath);
+
+        ////更新转发次数
+        await UpdateForwardCountAsync(message.ForwardPath);
+
+        var transaction = UnitOfWorkManager.Current;
+        if (transaction?.Options.IsTransactional == true)
         {
-            var transaction = UnitOfWorkManager.Current;
             var rollbackMessageId = message.Id;
             transaction.Failed += (_, _) =>
             {
                 if (transaction.IsCompleted) return;
                 try
                 {
+                    // Request cancellation can itself be the cause of rollback.
+                    using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                     Task.WhenAll(
-                        MessageCache.RemoveAsync(new MessageCacheKey(rollbackMessageId), hideErrors: false, considerUow: false),
-                        SessionMaxMessageIdCache.RemoveAsync(new SessionMaxMessageIdCacheKey(sessionId), hideErrors: false, considerUow: false),
+                        MessageCache.RemoveAsync(new MessageCacheKey(rollbackMessageId), hideErrors: false, considerUow: false, token: cleanup.Token),
+                        SessionMaxMessageIdCache.RemoveAsync(new SessionMaxMessageIdCacheKey(sessionId), hideErrors: false, considerUow: false, token: cleanup.Token),
                         SessionUnitCacheManager.RemoveSessionMessageAsync(sessionId, rollbackMessageId))
                         .GetAwaiter().GetResult();
                 }
                 catch (Exception ex)
                 {
-                    Logger.LogError(ex, "Failed to clean rolled-back room message cache {MessageId}", rollbackMessageId);
+                    Logger.LogError(ex, "Failed to clean rolled-back message cache {MessageId}", rollbackMessageId);
                 }
             };
         }
@@ -660,17 +675,6 @@ public partial class MessageManager(
         await SessionUnitCacheManager.UpdateLastMessageAsync(senderSessionUnit, message);
 
         var cacheEndMs = sw.ElapsedMilliseconds;
-        await SessionRepository.UpdateLastMessageIdAsync(sessionId, message.Id);
-
-        // update SessionUnitSetting LastSendMessageId
-        await SessionUnitSettingRepository.UpdateLastSendMessageAsync(senderSessionUnit.Id, message.Id, message.CreationTime);
-
-        //更新引用次数
-        await UpdateQuoteCountAsync(message.QuotePath);
-
-        ////更新转发次数
-        await UpdateForwardCountAsync(message.ForwardPath);
-
         // 发出事件 (移动到本地事伯 MessageCreated)
         //await PublishDistributedEventAsync(message, message.ForwardMessageId.HasValue ? Command.Forward : Command.Created);
 
@@ -709,8 +713,8 @@ public partial class MessageManager(
         Logger.LogInformation(
             "CreateMessageAsync MessageId={MessageId} TotalMs={TotalMs} PrepareMs={PrepareMs} SequenceMs={SequenceMs} CachePrepareMs={CachePrepareMs} InsertMs={InsertMs} AttachmentsMs={AttachmentsMs} CacheWriteMs={CacheWriteMs} FinalUpdatesMs={FinalUpdatesMs}",
             message.Id, sw.ElapsedMilliseconds, preparationMs, sequenceEndMs - preparationMs,
-            beforeInsertMs - sequenceEndMs, insertEndMs - beforeInsertMs, beforeCacheMs - insertEndMs,
-            cacheEndMs - beforeCacheMs, sw.ElapsedMilliseconds - cacheEndMs);
+            beforeInsertMs - sequenceEndMs, insertEndMs - beforeInsertMs, beforeUpdatesMs - insertEndMs,
+            cacheEndMs - beforeCacheMs, beforeCacheMs - beforeUpdatesMs);
 
         return message;
     }
@@ -1123,9 +1127,6 @@ public partial class MessageManager(
         bool considerUow,
         CancellationToken token)
     {
-        await SessionMaxMessageIdCache.SetAsync(new SessionMaxMessageIdCacheKey(message.SessionId.Value),
-            new SessionMaxMessageIdCacheItem { MaxMessageId = message.Id }, hideErrors: hideErrors);
-
         var messageInfo = ObjectMapper.Map<Message, MessageCacheItem>(message);
 
         //fix: 导航属性没有加载完全 改为手动转换Map
@@ -1138,7 +1139,12 @@ public partial class MessageManager(
 
         messageInfo.Content ??= message.GetContentDto();
 
-        await MessageCache.SetAsync(new MessageCacheKey(messageInfo.Id), messageInfo.ToSlimRedisCopy(), options ?? CacheOptions, hideErrors, considerUow, token);
+        // Both values are ready. Await both writes before publishing the sorted-set entry.
+        var slim = messageInfo.ToSlimRedisCopy();
+        await Task.WhenAll(
+            SessionMaxMessageIdCache.SetAsync(new SessionMaxMessageIdCacheKey(message.SessionId.Value),
+                new SessionMaxMessageIdCacheItem { MaxMessageId = message.Id }, hideErrors: hideErrors, token: token),
+            MessageCache.SetAsync(new MessageCacheKey(messageInfo.Id), slim, options ?? CacheOptions, hideErrors, considerUow, token));
 
         return messageInfo;
     }
