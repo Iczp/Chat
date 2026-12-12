@@ -418,6 +418,7 @@ public partial class MessageManager(
                 receiverSessionUnitId, quoteMessageId, remindList, callSummary: callSummary,
                 onSequenceAllocated: () => sequenceReturnedMs = sendClock.ElapsedMilliseconds);
             var completeStartedMs = sendClock.ElapsedMilliseconds;
+            cancellationToken.ThrowIfCancellationRequested();
             await uow.CompleteAsync(cancellationToken);
             if (sequenceReturnedMs is long allocated && committedMs is long committed)
             {
@@ -642,6 +643,7 @@ public partial class MessageManager(
         ////更新转发次数
         await UpdateForwardCountAsync(message.ForwardPath);
 
+        cancellationTokenProvider.Token.ThrowIfCancellationRequested();
         var transaction = UnitOfWorkManager.Current;
         if (transaction?.Options.IsTransactional == true)
         {

@@ -24,7 +24,6 @@ public class SessionUnitSettingRepository(
             .ExecuteUpdateAsync(s => s
                 .SetProperty(b => b.LastModificationTime, b => Clock.Now)
                 .SetProperty(b => b.LastSendMessageId, b => lastSendMessageId)
-                .SetProperty(b => b.LastSendTime, b => lastSendTime)
-            );
+                .SetProperty(b => b.LastSendTime, b => lastSendTime), GetCancellationToken());
     }
 }
