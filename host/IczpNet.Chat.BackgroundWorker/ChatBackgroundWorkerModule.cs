@@ -56,6 +56,9 @@ public class ChatBackgroundWorkerModule : AbpModule
         await context.ServiceProvider
             .GetRequiredService<IczpNet.Chat.Licenses.ILicenseStateProvider>()
             .RefreshAsync(advanceHighWaterMark: true);
+        if (context.ServiceProvider.GetRequiredService<IConfiguration>().GetValue<bool>("Chat:Workers:ConsumerOnly"))
+            return;
+
         await context.AddBackgroundWorkerAsync<IczpNet.Chat.Licenses.LicenseMonitorWorker>();
 
         if (context.ServiceProvider.GetRequiredService<IConfiguration>()
@@ -107,8 +110,18 @@ public class ChatBackgroundWorkerModule : AbpModule
         });
         Configure<AbpBackgroundJobWorkerOptions>(options => options.DefaultTimeout = 864000);
         Configure<AbpDistributedCacheOptions>(options => options.KeyPrefix = configuration["Cache:KeyPrefix"] ?? "Chat:");
-        Configure<AbpBackgroundJobOptions>(options => options.IsJobExecutionEnabled = true);
-        Configure<AbpBackgroundWorkerOptions>(options => options.IsEnabled = true);
+        // A queue consumer must not acquire jobs already persisted in the shared Quartz store.
+        var consumerOnly = configuration.GetValue<bool>("Chat:Workers:ConsumerOnly");
+        Serilog.Log.Information("Chat Worker ConsumerOnly={ConsumerOnly} Periodic={Periodic}", consumerOnly,
+            configuration.GetValue("Chat:Workers:EnablePeriodic", true));
+        if (consumerOnly)
+        {
+            // AbpQuartzModule starts persisted triggers independently of ABP worker registration.
+            PostConfigure<Volo.Abp.Quartz.AbpQuartzOptions>(options =>
+                options.StartSchedulerFactory = _ => System.Threading.Tasks.Task.CompletedTask);
+        }
+        Configure<AbpBackgroundJobOptions>(options => options.IsJobExecutionEnabled = !consumerOnly);
+        Configure<AbpBackgroundWorkerOptions>(options => options.IsEnabled = !consumerOnly);
         var durableReports = configuration.GetValue<bool>("MessageReport:DurableFactsEnabled");
         var durableIdentity = configuration.GetValue<bool>("IM:Events:DurableIdentityEnabled");
         var durableAi = configuration.GetValue<bool>("AiRunDispatcher:DurableDispatchEnabled");
@@ -147,7 +160,7 @@ public class ChatBackgroundWorkerModule : AbpModule
             if (durableReports || durableAi || durableRealtime || durableCallCenter || durableDeveloper)
             {
                 options.Outboxes.Configure(ChatEntityFrameworkCoreModule.MessageOutboxName, outbox =>
-                    outbox.IsSendingEnabled = true);
+                    outbox.IsSendingEnabled = !consumerOnly);
             }
             if (durableReports || durableIdentity || durableAi || durableCallCenter || durableDeveloper)
             {
@@ -181,7 +194,7 @@ public class ChatBackgroundWorkerModule : AbpModule
             minio.WithSSL = string.Equals(configuration["Blob:Minio:WithSSL"], "true", StringComparison.OrdinalIgnoreCase);
             minio.CreateBucketIfNotExists = true;
         })));
-        context.Services.AddHostedService<AiRunDispatcher>();
+        if (!consumerOnly) context.Services.AddHostedService<AiRunDispatcher>();
     }
 
     private static (int Width, int Height) ParseSize(string value, (int Width, int Height) fallback)
