@@ -38,10 +38,21 @@ public class ConnectionManager(
 
         if (!connection.ServerHostId.IsNullOrWhiteSpace())
         {
-            var serverHost = await ServerHostRepository.FindAsync(connection.ServerHostId, cancellationToken: token);
-            serverHost ??= await ServerHostRepository.InsertAsync(new ServerHost(connection.ServerHostId), autoSave: true, cancellationToken: token);
-            //connection.ServerHost = serverHost;
-            Logger.LogInformation($"Insert ServerHost:{serverHost.Id}");
+            var hostId = connection.ServerHostId;
+            if (await ServerHostRepository.FindAsync(hostId, cancellationToken: token) == null)
+            {
+                // Concurrent reconnects race to register a freshly started host.
+                // Commit the registration before releasing the distributed lock.
+                var locks = LazyServiceProvider.LazyGetRequiredService<Volo.Abp.DistributedLocking.IAbpDistributedLock>();
+                await using var handle = await locks.TryAcquireAsync($"Chat:ServerHost:{hostId}", TimeSpan.FromSeconds(10), token);
+                using var registration = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: true);
+                if (await ServerHostRepository.FindAsync(hostId, cancellationToken: token) == null)
+                {
+                    if (handle == null) throw new TimeoutException("Server host registration timed out.");
+                    await ServerHostRepository.InsertAsync(new ServerHost(hostId), cancellationToken: token);
+                }
+                await registration.CompleteAsync(token);
+            }
         }
 
         var entity = await Repository.FindAsync(connection.Id, cancellationToken: token);

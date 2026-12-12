@@ -617,6 +617,8 @@ public class SessionUnitManager(
     /// <inheritdoc />
     public virtual async Task<SessionUnit> SetReadMessageIdAsync(SessionUnit entity, bool isForce = false, long? messageId = null)
     {
+        // Read-only authorization snapshots must not mark the whole graph modified.
+        entity = await Repository.GetAsync(entity.Id);
         var isNullOrZero = messageId == null || messageId == 0;
 
         // An empty session has no valid Message Id to store as its read
@@ -638,6 +640,10 @@ public class SessionUnitManager(
             Assert.If(entity.SessionId != message.SessionId, $"Not in same session,messageId:{messageId}");
         }
 
+        if (entity.Setting.ReadMessageId > lastMessageId ||
+            (!isForce && entity.Setting.ReadMessageId == lastMessageId))
+            return entity;
+
         var counter = new SessionUnitCounterInfo()
         {
             Id = entity.Id,
@@ -654,11 +660,8 @@ public class SessionUnitManager(
         {
             counter = await GetCounterAsync(entity.Id, lastMessageId);
         }
-        // 更新Setting
-        await SetEntityAsync(entity, x => x.UpdateCounter(counter));
+        entity.UpdateCounter(counter);
         counter.CounterVersion = entity.Setting.CounterVersion;
-        // 更新记数器
-        entity = await Repository.UpdateCountersync(counter);
 
         var cachedEntity = ObjectMapper.Map<SessionUnit, SessionUnitCacheItem>(entity);
         var scopeFactory = LazyServiceProvider.LazyGetRequiredService<IServiceScopeFactory>();

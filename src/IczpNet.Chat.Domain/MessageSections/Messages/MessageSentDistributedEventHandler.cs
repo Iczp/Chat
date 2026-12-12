@@ -258,7 +258,7 @@ public class MessageSentDistributedEventHandler(
             MessageCreationTime = message.CreationTime
         };
 
-        Logger.LogInformation($"{nameof(SessionUnitIncrementJobArgs)}:{JsonSerializer.Serialize(sessionUnitIncrementJobArgs)}");
+        Logger.LogDebug("Scheduling counter update for {MessageId}", message.Id);
 
         var jobId = await BackgroundJobManager.EnqueueAsync(sessionUnitIncrementJobArgs);
         Logger.LogInformation($"{nameof(SessionUnitIncrementJobArgs)} backgroupJobId:{jobId},messageId={message.Id}");
@@ -331,7 +331,7 @@ public class MessageSentDistributedEventHandler(
             FollowerIdList = followingSessionUnitIdList,
         };
 
-        Logger.LogInformation($"PublishMessageDistributedEventAsync-eventData:{JsonSerializer.Serialize(eventData)}");
+        Logger.LogDebug("Publishing {Command} for {MessageId}", eventData.Command, eventData.MessageId);
 
         await DistributedEventBus.PublishAsync(eventData, onUnitOfWorkComplete: false);
 

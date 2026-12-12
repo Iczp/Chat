@@ -13,6 +13,8 @@ using System.ComponentModel.DataAnnotations;
 using System.Linq;
 using System.Threading.Tasks;
 using Volo.Abp;
+using Volo.Abp.Data;
+using Volo.Abp.Uow;
 using Volo.Abp.Domain.Repositories;
 
 namespace IczpNet.Chat.SessionUnitSettings;
@@ -139,11 +141,24 @@ public class SessionUnitSettingAppService(
     [HttpPost]
     public virtual async Task<SessionUnitOwnerDto> SetReadAsync([Required] Guid sessionUnitId, bool isForce = false, long? messageId = null)
     {
-        var entity = await GetAndCheckPolicyAsync(SetReadedPolicyName, sessionUnitId);
-
-        var sessionUnit = await SessionUnitManager.SetReadMessageIdAsync(entity, isForce, messageId);
-
-        return await MapToDtoAsync(sessionUnit);
+        // Each retry needs a fresh tracked snapshot, including the setting's version.
+        for (var attempt = 1; ; attempt++)
+        {
+            using var work = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: true);
+            try
+            {
+                var entity = await GetAndCheckPolicyAsync(SetReadedPolicyName, sessionUnitId);
+                var unit = await SessionUnitManager.SetReadMessageIdAsync(entity, isForce, messageId);
+                var result = await MapToDtoAsync(unit);
+                await work.CompleteAsync();
+                return result;
+            }
+            catch (AbpDbConcurrencyException) when (attempt < 4 && !work.IsCompleted)
+            {
+                await work.RollbackAsync();
+                await Task.Delay(Random.Shared.Next(5, 20) * attempt);
+            }
+        }
     }
 
     /// <summary>

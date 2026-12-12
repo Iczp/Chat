@@ -8,6 +8,12 @@ using IczpNet.Chat.MessageSections.Templates;
 using IczpNet.Chat.RedEnvelopes;
 using IczpNet.Chat.SessionUnits;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage;
+using IczpNet.Chat.MessageSections.MessageFollowers;
+using System.Text.Json;
+using System.Diagnostics;
+using Microsoft.Extensions.Logging;
 using IczpNet.Chat.Specifications;
 using System;
 using System.Threading;
@@ -26,19 +32,72 @@ public class MessageRepository(IDbContextProvider<ChatDbContext> dbContextProvid
         CancellationToken cancellationToken = default)
     {
         var context = await GetDbContextAsync();
+        var batch = entities.ToList();
+        // Only newly constructed links with no additional state can bypass EF.
+        // Keep the graph path for other providers and non-transactional callers.
+        var links = new List<(Message Owner, MessageFollower Link)>();
+        if (autoSave && context.Database.IsSqlServer() && context.Database.CurrentTransaction != null &&
+            batch.Sum(x => x.MessageFollowerList.Count) >= 42 &&
+            batch.All(m => m.Id == 0 && m.MessageFollowerList.All(f => f.MessageId == 0 &&
+                f.SessionUnit == null && f.ExtraProperties.Count == 0 && f.CreationTime == default &&
+                !f.CreatorId.HasValue && !f.LastModificationTime.HasValue && !f.LastModifierId.HasValue)))
+        {
+            foreach (var message in batch)
+            {
+                links.AddRange(message.MessageFollowerList.Select(f => (message, f)));
+                message.MessageFollowerList.Clear();
+            }
+        }
+        var timer = Stopwatch.StartNew();
         // ABP sees the batch leader as CurrentUser. Preserve the original actor on
         // each new child (content, follower, reminder, counters) before SaveChanges.
-        foreach (var message in entities)
+        foreach (var message in batch)
         {
             cancellationToken.ThrowIfCancellationRequested();
             context.ChangeTracker.TrackGraph(message, node =>
             {
-                node.Entry.State = EntityState.Added;
                 if (message.CreatorId.HasValue && node.Entry.Metadata.FindProperty("CreatorId")?.ClrType == typeof(Guid?))
                     node.Entry.Property("CreatorId").CurrentValue ??= message.CreatorId;
+                // ABP applies the current principal when the entry starts tracking.
+                node.Entry.State = EntityState.Added;
             });
         }
         if (autoSave) await context.SaveChangesAsync(cancellationToken);
+        if (links.Count == 0) return;
+
+        var graphMs = timer.ElapsedMilliseconds;
+        var model = context.Model.FindEntityType(typeof(MessageFollower))!;
+        var table = context.GetService<ISqlGenerationHelper>().DelimitIdentifier(model.GetTableName()!, model.GetSchema());
+        foreach (var chunk in links.Chunk(2048))
+        {
+            var payload = JsonSerializer.Serialize(chunk.Select(x => new
+            {
+                MessageId = x.Owner.Id, x.Link.SessionUnitId, x.Link.IsRead,
+                x.Link.ConcurrencyStamp, x.Owner.CreationTime, x.Owner.CreatorId
+            }));
+            var sql = $$"""
+                INSERT INTO {{table}} ([MessageId],[SessionUnitId],[IsRead],[ConcurrencyStamp],[CreationTime],[CreatorId],[ExtraProperties])
+                SELECT [MessageId],[SessionUnitId],[IsRead],[ConcurrencyStamp],[CreationTime],[CreatorId],{1}
+                FROM OPENJSON({0}) WITH ([MessageId] bigint,[SessionUnitId] uniqueidentifier,[IsRead] bit,
+                    [ConcurrencyStamp] nvarchar(40),[CreationTime] datetime2,[CreatorId] uniqueidentifier)
+                """;
+            await context.Database.ExecuteSqlRawAsync(sql, new object[] { payload, "{}" }, cancellationToken);
+        }
+        var linksMs = timer.ElapsedMilliseconds - graphMs;
+        // Fixup restores the collections for the pending Message created events.
+        // Attach as existing rows so UOW completion cannot insert them twice.
+        foreach (var (owner, link) in links)
+        {
+            link.MessageId = owner.Id;
+            link.Message = owner;
+            var entry = context.Entry(link);
+            entry.Property(x => x.CreationTime).CurrentValue = owner.CreationTime;
+            entry.Property(x => x.CreatorId).CurrentValue = owner.CreatorId;
+            entry.State = EntityState.Unchanged;
+        }
+        if (timer.ElapsedMilliseconds >= 100)
+            Logger.LogInformation("Message graph {GraphMs} ms, {Rows} links {LinkMs} ms, fixup {FixupMs} ms",
+            graphMs, links.Count, linksMs, timer.ElapsedMilliseconds - graphMs - linksMs);
     }
 
     internal const string ClientMessageIdIndexName = "UX_Chat_Message_SenderUnit_ClientMsgId";

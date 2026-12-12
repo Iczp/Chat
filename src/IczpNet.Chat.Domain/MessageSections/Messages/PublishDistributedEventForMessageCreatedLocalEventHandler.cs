@@ -42,7 +42,7 @@ public class PublishDistributedEventForMessageCreatedLocalEventHandler(
     public async Task HandleEventAsync(EntityCreatedEventData<Message> eventData)
     {
         var message = eventData.Entity;
-        Logger.LogInformation($"{HandlerName} Created message:{message}");
+        Logger.LogDebug("Created message {MessageId}", message.Id);
         await PublishDistributedEventAsync(message);
     }
 

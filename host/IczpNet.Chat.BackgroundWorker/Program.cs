@@ -26,7 +26,11 @@ public class Program
         {
             var builder = WebApplication.CreateBuilder(args);
             builder.Host.AddAppSettingsSecretsJson().UseAutofac();
-            Log.Logger = new LoggerConfiguration().WithDailyLogFiles(builder.Configuration).CreateLogger();
+            Log.Logger = new LoggerConfiguration().WithDailyLogFiles(builder.Configuration)
+                .MinimumLevel.Override("Microsoft.EntityFrameworkCore.Database.Command", Serilog.Events.LogEventLevel.Warning)
+                .MinimumLevel.Override("Microsoft.AspNetCore.Authorization", Serilog.Events.LogEventLevel.Warning)
+                .MinimumLevel.Override("Microsoft.AspNetCore.Mvc.Infrastructure", Serilog.Events.LogEventLevel.Warning)
+                .MinimumLevel.Override("Microsoft.AspNetCore.Routing", Serilog.Events.LogEventLevel.Warning).CreateLogger();
             builder.Host.UseSerilog();
             Log.Information("Starting IczpNet.Chat.BackgroundWorker");
             await builder.AddApplicationAsync<ChatAppDeviceBackgroundWorkerModule>(options =>

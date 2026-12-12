@@ -24,6 +24,10 @@ public class Program
             builder.Host.AddAppSettingsSecretsJson().UseAutofac();
             Log.Logger = new LoggerConfiguration()
                 .WithDailyLogFiles(builder.Configuration)
+                .MinimumLevel.Override("Microsoft.EntityFrameworkCore.Database.Command", Serilog.Events.LogEventLevel.Warning)
+                .MinimumLevel.Override("Microsoft.AspNetCore.Authorization", Serilog.Events.LogEventLevel.Warning)
+                .MinimumLevel.Override("Microsoft.AspNetCore.Mvc.Infrastructure", Serilog.Events.LogEventLevel.Warning)
+                .MinimumLevel.Override("Microsoft.AspNetCore.Routing", Serilog.Events.LogEventLevel.Warning)
 #if DEBUG
                 .WriteTo.Async(sinks => sinks.Udp("127.0.0.1", 8899, System.Net.Sockets.AddressFamily.InterNetwork))
 #endif
