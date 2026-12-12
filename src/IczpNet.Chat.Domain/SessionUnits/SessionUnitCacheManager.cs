@@ -1421,20 +1421,33 @@ return 1";
     {
         ArgumentNullException.ThrowIfNull(message);
 
-        var stopwatch = Stopwatch.StartNew();
+        var members = (await GetRawMembersAsync(message.SessionId)).ToList();
+        if (members.Count == 0) return;
 
+        // Local backpressure only. The event handler retains the distributed message lock.
+        var large = members.Count > IncrementBatchSize;
+        if (large) await LargeGroupWrites.WaitAsync();
+        try
+        {
+            await IncrementMembersAsync(message, reminderIds, followerIds, members);
+        }
+        finally
+        {
+            if (large) LargeGroupWrites.Release();
+        }
+    }
+
+    private const int IncrementBatchSize = 512;
+    private static readonly SemaphoreSlim LargeGroupWrites = new(2, 2);
+
+    private async Task IncrementMembersAsync(MessageCacheItem message, List<Guid> reminderIds,
+        List<Guid> followerIds, List<KeyValuePair<SessionUnitElement, MemberScore>> members)
+    {
+        var stopwatch = Stopwatch.StartNew();
         var sessionId = message.SessionId;
         var lastMessageId = message.Id;
-
         var isPrivate = message.IsPrivate;
         var isRemindAll = message.IsRemindAll;
-
-        //var reminderIds = message.MessageReminderList.Select(x => x.SessionUnitId).ToHashSet();
-        //var followerIds = message.MessageFollowerList.Select(x => x.SessionUnitId).ToHashSet();
-
-        var receiverType = message.ReceiverType;
-
-        var members = (await GetRawMembersAsync(sessionId)).ToList();
 
         var memberMaps = await BatchGetMembersMapAsync(sessionId, MemberLoad.Immersed | MemberLoad.Creator | MemberLoad.Pinned | MemberLoad.Box);
         var immersedMap = memberMaps.Immersed;
@@ -1450,14 +1463,19 @@ return 1";
             members.Count,
             stopwatch.ElapsedMilliseconds);
 
-        if (members == null || members.Count == 0) return;
-
         stopwatch.Restart();
 
         var batch = Database.CreateBatch();
-
+        var queued = 0;
         foreach (var item in members)
         {
+            if (queued == IncrementBatchSize)
+            {
+                await DrainAsync(batch);
+                batch = Database.CreateBatch();
+                queued = 0;
+            }
+            queued++;
             var element = item.Key;
             var unitId = element.SessionUnitId;
             var ownerId = element.OwnerId;
@@ -1572,8 +1590,16 @@ return 1";
         }
         // SessionMembers
         Expire(batch, SessionMembersSetKey(sessionId), CacheExpire);
+        await DrainAsync(batch);
 
-        batch.Execute();
+        async Task DrainAsync(IBatch pending)
+        {
+            // A response on this Redis connection bounds outstanding pipelined writes.
+            // Do not replay non-idempotent increments on ambiguous timeouts.
+            var tail = pending.KeyExistsAsync(SessionMembersSetKey(sessionId));
+            pending.Execute();
+            await tail;
+        }
 
         Logger.LogInformation("[{method}] executed, lastMessageId:{lastMessageId}, Elapsed:{Elapsed}ms",
             nameof(BatchIncrementAsync),

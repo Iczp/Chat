@@ -25,7 +25,8 @@ public class SessionUnitFlushWorker : AsyncPeriodicBackgroundWorkerBase
         if (!_options.Value.AutoFlushDirtyEnabled) return;
         var uowManager = workerContext.ServiceProvider.GetRequiredService<IUnitOfWorkManager>();
         using var uow = uowManager.Begin(requiresNew: true, isTransactional: true);
-        await workerContext.ServiceProvider.GetRequiredService<ISessionUnitManager>().FlushDirtyAsync();
+        // Bound the number of member rows locked by each repeatable-read flush transaction.
+        await workerContext.ServiceProvider.GetRequiredService<ISessionUnitManager>().FlushDirtyAsync(jobSize: 250);
         await uow.CompleteAsync();
     }
 }
