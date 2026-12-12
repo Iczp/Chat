@@ -73,6 +73,7 @@ public class SendMessageToClientDistributedEventHandler(
         public long Last;
         public long IdleSince;
         public bool Sending;
+        public object Gap;
         public SortedDictionary<long, Queue<TaskCompletionSource>> Pending { get; } = [];
     }
 
@@ -120,16 +121,6 @@ public class SendMessageToClientDistributedEventHandler(
             ReleaseNext(stream);
         }
 
-        // Allow an initial burst to reorder. Never skip a slow in-flight socket write.
-        while (!turn.Task.IsCompleted)
-        {
-            var timeout = Task.Delay(stream.Last == 0 ? 1000 : 12000);
-            if (await Task.WhenAny(turn.Task, timeout) == timeout)
-            {
-                lock (Streams)
-                    if (!turn.Task.IsCompleted) ReleaseNext(stream, allowGap: true);
-            }
-        }
         await turn.Task;
         try { await deliver(); }
         finally
@@ -148,9 +139,30 @@ public class SendMessageToClientDistributedEventHandler(
     {
         if (stream.Sending || stream.Pending.Count == 0) return;
         var (seq, queue) = stream.Pending.First();
-        if (!allowGap && (stream.Last == 0 || seq > stream.Last + 1)) return;
+        if (!allowGap && (stream.Last == 0 || seq > stream.Last + 1))
+        {
+            // One deadline per missing predecessor. An old wait must never
+            // release a later gap after delivery has made progress.
+            if (stream.Gap == null)
+            {
+                stream.Gap = new object();
+                _ = ExpireGapAsync(stream, stream.Gap, stream.Last == 0 ? 1000 : 12000);
+            }
+            return;
+        }
+        stream.Gap = null;
         stream.Sending = true;
         queue.Dequeue().SetResult();
         if (queue.Count == 0) stream.Pending.Remove(seq);
+    }
+
+    private static async Task ExpireGapAsync(Stream stream, object gap, int delayMs)
+    {
+        await Task.Delay(delayMs).ConfigureAwait(false);
+        lock (Streams)
+        {
+            if (ReferenceEquals(stream.Gap, gap))
+                ReleaseNext(stream, allowGap: true);
+        }
     }
 }

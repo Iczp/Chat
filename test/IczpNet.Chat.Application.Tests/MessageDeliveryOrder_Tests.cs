@@ -47,4 +47,20 @@ public class MessageDeliveryOrder_Tests
         await Assert.ThrowsAsync<InvalidOperationException>(() => failed);
         await Task.WhenAll(next, other).WaitAsync(TimeSpan.FromSeconds(5));
     }
+
+    [Fact]
+    public async Task Initial_reorder_timeout_cannot_release_a_second_gap()
+    {
+        var key = (Guid.NewGuid(), Guid.NewGuid());
+        var order = new List<int>();
+        Task Push(int seq) => Deliver(key, seq, () => { order.Add(seq); return Task.CompletedTask; });
+        var first = Push(11);
+        await Task.Delay(100);
+        var third = Push(13);
+        await first.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(350);
+        var second = Push(12);
+        await Task.WhenAll(second, third).WaitAsync(TimeSpan.FromSeconds(5));
+        order.ShouldBe(new[] { 11, 12, 13 });
+    }
 }
