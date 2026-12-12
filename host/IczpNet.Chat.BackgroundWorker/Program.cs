@@ -37,6 +37,13 @@ public class Program
                 options.UseConfiguredEventBus(builder.Configuration, "chat-worker-v1", typeof(RedisDistributedEventBusModule)));
             var app = builder.Build();
             await app.InitializeApplicationAsync();
+            // Bind after ABP initialization. Dependency outages must not trigger restart loops.
+            app.MapGet("/health/startup", () => Microsoft.AspNetCore.Http.Results.Ok());
+            app.MapGet("/health/live", () => Microsoft.AspNetCore.Http.Results.Ok());
+            app.MapGet("/health/ready", (StackExchange.Redis.IConnectionMultiplexer redis) =>
+                !app.Lifetime.ApplicationStopping.IsCancellationRequested && redis.IsConnected
+                    ? Microsoft.AspNetCore.Http.Results.Ok()
+                    : Microsoft.AspNetCore.Http.Results.StatusCode(503));
             await app.RunAsync();
         }
         catch (Exception exception)
