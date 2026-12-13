@@ -40,7 +40,7 @@ public class CallProtocolAndToken_Tests
         var opts = Microsoft.Extensions.Options.Options.Create(new LiveKitOptions
         {
             ApiKey = "lk_test_key",
-            ApiSecret = "0123456789abcdef0123456789abcdef"
+            ApiSecret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))
         });
         var client = new LiveKitHttpClient(Substitute.For<IHttpClientFactory>(), opts);
 

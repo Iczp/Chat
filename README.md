@@ -316,3 +316,10 @@ flowchart TD
 ## 许可证 (License)
 
 本项目采用 [MIT License](LICENSE) 授权许可。
+
+## 本地私密配置
+
+- 从仓库更新前，先在受保护的位置备份本机的 `.env` 和各宿主项目的 `appsettings.secrets.json`。旧版本曾跟踪这些文件，拉取删除提交或切换旧分支可能删除或覆盖本地配置。
+- 在相应 Compose 目录复制 `.env.example` 为 `.env`，按环境填入配置。不要使用示例值作为运行凭据。通过 `docker compose config -q` 校验，避免把完整配置写入日志。
+- 直接运行 .NET 时，按各项目 `appsettings.json` 中留空的连接、签名和认证配置，在同目录的 `appsettings.secrets.json` 中配置同名嵌套字段。部署时使用环境变量或外部 Secret 挂载，发布包不携带本机密钥。多实例共用的签名和加密配置必须保持一致。
+- 新克隆的工作区先安装 Gitleaks 8.30.1，再执行 `git config --local core.hooksPath .githooks` 启用提交前检查。若已有自定义钩子，合并检查逻辑。钩子拦截私密文件并扫描暂存区，不能代替已泄露凭据的撤销。

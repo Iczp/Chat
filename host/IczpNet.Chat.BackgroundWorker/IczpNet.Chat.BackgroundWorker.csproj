@@ -46,4 +46,7 @@
     <ProjectReference Include="..\IczpNet.Chat.Host.Shared\IczpNet.Chat.Host.Shared.csproj" />
     <ProjectReference Include="..\IczpNet.Chat.AiProviders\IczpNet.Chat.AiProviders.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <Content Update="appsettings.secrets.json" CopyToPublishDirectory="Never" />
+  </ItemGroup>
 </Project>

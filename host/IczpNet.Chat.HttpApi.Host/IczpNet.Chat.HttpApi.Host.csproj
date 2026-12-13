@@ -98,4 +98,7 @@
     </PackageReference>
   </ItemGroup>
 
+  <ItemGroup>
+    <Content Update="appsettings.secrets.json" CopyToPublishDirectory="Never" />
+  </ItemGroup>
 </Project>

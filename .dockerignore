@@ -96,3 +96,11 @@ LICENSE
 **/keys/
 *.lic
 license/
+
+# Never send local secrets or diagnostics to the image builder.
+**/.env
+**/.env.*
+**/*.local.env
+**/*.secrets.json
+**/.codex-attachments
+**/Logs/

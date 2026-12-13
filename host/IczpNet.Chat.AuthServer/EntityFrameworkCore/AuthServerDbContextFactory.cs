@@ -21,7 +21,9 @@ public class AuthServerDbContextFactory : IDesignTimeDbContextFactory<AuthServer
     {
         var builder = new ConfigurationBuilder()
             .SetBasePath(Directory.GetCurrentDirectory())
-            .AddJsonFile("appsettings.json", optional: false);
+            .AddJsonFile("appsettings.json", optional: false)
+            .AddJsonFile("appsettings.secrets.json", optional: true)
+            .AddEnvironmentVariables();
 
         return builder.Build();
     }

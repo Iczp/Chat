@@ -266,3 +266,10 @@ host/IczpNet.Chat.Blazor.Server.Host/Logs/logs.txt
 **/*.private.json
 *.lic
 license/
+
+# Local credentials. Keep only sanitised examples in Git.
+.env
+.env.*
+!.env.example
+*.secrets.json
+*.tmp.local
