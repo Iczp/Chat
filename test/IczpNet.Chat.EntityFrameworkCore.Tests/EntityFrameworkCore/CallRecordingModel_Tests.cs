@@ -27,7 +27,7 @@ public class CallRecordingModel_Tests : ChatTestBase<MessageQueryReviewTestModul
             Assert.True(rowVersion.IsConcurrencyToken);
             Assert.Equal(ValueGenerated.OnAddOrUpdate, rowVersion.ValueGenerated);
             Assert.Contains(recording.GetIndexes(), index => index.IsUnique && index.Properties.Select(p => p.Name)
-                .SequenceEqual([nameof(CallRecording.CallId), nameof(CallRecording.RoomEpoch)]));
+                .SequenceEqual([nameof(CallRecording.CallId), nameof(CallRecording.RoomEpoch), nameof(CallRecording.RecordingSeq)]));
             Assert.Contains(consent.GetIndexes(), index => index.IsUnique && index.Properties.Select(p => p.Name)
                 .SequenceEqual([nameof(CallRecordingConsent.CallId), nameof(CallRecordingConsent.RoomEpoch),
                     nameof(CallRecordingConsent.CallParticipantId), nameof(CallRecordingConsent.RequestId)]));
