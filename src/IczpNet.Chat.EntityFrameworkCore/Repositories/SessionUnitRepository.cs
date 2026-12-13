@@ -4,7 +4,6 @@ using IczpNet.Chat.EntityFrameworkCore;
 using IczpNet.Chat.SessionUnits;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Metadata.Internal;
 using Microsoft.Extensions.Logging;
 using System;
 using System.Collections.Generic;
@@ -12,7 +11,6 @@ using System.Diagnostics;
 using System.Linq;
 using System.Linq.Dynamic.Core;
 using System.Linq.Expressions;
-using System.Text;
 using System.Threading;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -47,30 +45,6 @@ public class SessionUnitRepository(IDbContextProvider<ChatDbContext> dbContextPr
         return false;
     }
 
-    protected virtual async Task<string> GetTableNameAsync(ChatDbContext context, Type typeofEntity)
-    {
-        return await GetTableNameForEntityAsync(context, typeofEntity);
-    }
-
-    protected virtual async Task<string> GetTableNameAsync(Type typeofEntity)
-    {
-        var context = await GetDbContextAsync();
-
-        return await GetTableNameAsync(context, typeofEntity);
-    }
-    protected virtual Task<string> GetTableNameForEntityAsync(ChatDbContext context, Type typeofEntity)
-    {
-        var entityType = context.Model.FindEntityType(typeof(SessionUnit));
-        var schema = entityType.GetSchema();
-        var tableName = entityType.GetTableName();
-        if (string.IsNullOrWhiteSpace(tableName))
-        {
-            tableName = "dbo";
-        }
-        var table = $"{schema}.{tableName}";
-        return Task.FromResult(table);
-    }
-
     private static Expression<Func<SessionUnit, bool>> GetSessionUnitPredicate(DateTime messageCreationTime, Guid? sessionId = null)
     {
         var express = SessionUnit.GetActivePredicate(messageCreationTime);
@@ -91,48 +65,20 @@ public class SessionUnitRepository(IDbContextProvider<ChatDbContext> dbContextPr
         return context.SessionUnit.Where(predicate);
     }
 
-    protected virtual Task<int> BatchUpdateLastMessageIdAsync(Guid sessionId, long lastMessageId, List<Guid> sessionUnitIdList = null)
-    {
-        return BatchUpdateLastMessageIdByEf7Async(sessionId, lastMessageId);
-    }
-
-    [Obsolete("使用 BatchUpdateLastMessageIdAsync")]
-    protected virtual async Task<int> BatchUpdateLastMessageIdBySqlAsync(Guid sessionId, long lastMessageId, List<Guid> sessionUnitIdList = null)
+    protected virtual async Task<int> BatchUpdateLastMessageIdAsync(Guid sessionId, long lastMessageId, List<Guid> sessionUnitIdList = null)
     {
         var context = await GetDbContextAsync();
-
-        var table = await GetTableNameAsync(context, typeof(SessionUnit));
-
-        var sql = @$"Update {table} set {nameof(SessionUnit.LastMessageId)}=@LastMessageId where {nameof(SessionUnit.SessionId)}=@SessionId and [{nameof(SessionUnit.IsDeleted)}]=@IsDeleted and {nameof(SessionUnit.LastMessageId)}<@LastMessageId";
-
-        var parameters = new List<SqlParameter>()
+        var query = context.SessionUnit
+            .Where(x => x.SessionId == sessionId && !x.IsDeleted)
+            .Where(x => x.LastMessageId == null || x.LastMessageId < lastMessageId);
+        if (sessionUnitIdList is { Count: > 0 })
         {
-            new SqlParameter("@LastMessageId", lastMessageId),
-            new SqlParameter("@SessionId", sessionId),
-            new SqlParameter("@IsDeleted", false),
-        };
-
-        if (sessionUnitIdList.IsAny())
-        {
-            sql += " and id in(@SessionUnitIdList)";
-            parameters.Add(new SqlParameter("@SessionUnitIdList", sessionUnitIdList));
+            query = query.Where(x => sessionUnitIdList.Contains(x.Id));
         }
 
-        return await context.Database.ExecuteSqlRawAsync(sql, parameters);
-    }
-
-    protected virtual async Task<int> BatchUpdateLastMessageIdByEf7Async(Guid sessionId, long lastMessageId, List<Guid> sessionUnitIdList = null)
-    {
-        var context = await GetDbContextAsync();
-
-        ////EF7.0  https://learn.microsoft.com/en-us/ef/core/what-is-new/ef-core-7.0/whatsnew
-        return await context.SessionUnit
-            .Where(x => x.SessionId == sessionId && !x.IsDeleted)
-            .WhereIf(sessionUnitIdList.IsAny(), x => sessionUnitIdList.Contains(x.Id))
-            .ExecuteUpdateAsync(s => s
-                .SetProperty(b => b.LastMessageId, b => lastMessageId)
-            //.SetProperty(b => b.LastModificationTime, b => Clock.Now)
-            );
+        return await query.ExecuteUpdateAsync(
+            setters => setters.SetProperty(x => x.LastMessageId, lastMessageId),
+            GetCancellationToken());
     }
 
     protected virtual async Task<int> UpdateSenderLastMessageIdAsync(IQueryable<SessionUnit> query, Guid senderSessionUnitId, long lastMessageId, long? ticks)
@@ -496,66 +442,6 @@ public class SessionUnitRepository(IDbContextProvider<ChatDbContext> dbContextPr
         return restored.Count;
     }
 
-    protected virtual async Task<int> BatchUpdateSqlRawAsync(List<SessionUnitCacheItem> items)
-    {
-        if (items == null || items.Count == 0) return 0;
-
-        var context = await GetDbContextAsync();
-        var table = await GetTableNameAsync(context, typeof(SessionUnit));
-        int totalEffectedRows = 0;
-
-        // 每 200 条处理一次，防止参数超过 2100 个限制
-        foreach (var batch in items.Chunk(200))
-        {
-            var sqlBuilder = new StringBuilder();
-            var parameters = new List<SqlParameter>();
-            int i = 0;
-
-            foreach (var item in batch)
-            {
-                // 为每一行生成唯一的参数名
-                string id = $"@Id_{i}";
-                string lastMessageId = $"@LastMessageId_{i}";
-                string publicBadge = $"@PublicBadge_{i}";
-                string privateBadge = $"@PrivateBadge_{i}";
-                string followingCount = $"@FollowingCount_{i}";
-                string remindAllCount = $"@RemindAllCount_{i}";
-                string remindMeCount = $"@RemindMeCount_{i}";
-                var ticks = $"@Ticks_{i}";
-                var sorting = $"@Sorting_{i}";
-
-                sqlBuilder.AppendLine($@"
-                UPDATE {table} 
-                SET 
-                    [{nameof(SessionUnit.LastMessageId)}] = {lastMessageId},
-                    [{nameof(SessionUnit.PublicBadge)}] = {publicBadge},
-                    [{nameof(SessionUnit.PrivateBadge)}] = {privateBadge},
-                    [{nameof(SessionUnit.FollowingCount)}] = {followingCount},
-                    [{nameof(SessionUnit.RemindAllCount)}] = {remindAllCount},
-                    [{nameof(SessionUnit.RemindMeCount)}] = {remindMeCount},
-                    [{nameof(SessionUnit.Ticks)}] = {ticks},
-                    [{nameof(SessionUnit.Sorting)}] = {sorting}
-                WHERE [{nameof(SessionUnit.Id)}] = {id} AND [{nameof(SessionUnit.LastMessageId)}] <= {lastMessageId}");
-
-                parameters.Add(new SqlParameter(id, item.Id));
-                parameters.Add(new SqlParameter(lastMessageId, item.LastMessageId));
-                parameters.Add(new SqlParameter(publicBadge, item.PublicBadge));
-                parameters.Add(new SqlParameter(privateBadge, item.PrivateBadge));
-                parameters.Add(new SqlParameter(followingCount, item.FollowingCount));
-                parameters.Add(new SqlParameter(remindAllCount, item.RemindAllCount));
-                parameters.Add(new SqlParameter(remindMeCount, item.RemindMeCount));
-                parameters.Add(new SqlParameter(ticks, item.Ticks));
-                parameters.Add(new SqlParameter(sorting, item.Sorting));
-
-                i++;
-            }
-
-            // 一次性发送这 200 条 UPDATE 语句
-            totalEffectedRows += await context.Database.ExecuteSqlRawAsync(sqlBuilder.ToString(), parameters.ToArray());
-        }
-
-        return totalEffectedRows;
-    }
     protected virtual async Task<int> BatchUpdateBulkExtensionsAsync(List<SessionUnitCacheItem> items)
     {
         if (items == null || items.Count == 0)

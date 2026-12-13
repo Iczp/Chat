@@ -2,6 +2,7 @@ using System;
 using System.Threading.Tasks;
 using IczpNet.Chat.Enums;
 using IczpNet.Chat.Sessions;
+using IczpNet.Chat.SessionUnitSettings;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Volo.Abp.EntityFrameworkCore;
@@ -12,6 +13,28 @@ namespace IczpNet.Chat.EntityFrameworkCore;
 
 public class SessionSequenceRepository_Tests : ChatTestBase<MessageQueryReviewTestModule>
 {
+    [Fact]
+    public async Task Single_sender_batch_keeps_time_of_highest_message_on_replay()
+    {
+        await WithUnitOfWorkAsync(async () =>
+        {
+            var db = await ServiceProvider.GetRequiredService<IDbContextProvider<ChatDbContext>>().GetDbContextAsync();
+            await db.Database.ExecuteSqlRawAsync("PRAGMA foreign_keys=OFF");
+            var unit = Guid.NewGuid();
+            await MessageVisibilityQuery_Tests.InsertAsync<SessionUnitSetting>(db,
+                new() { ["SessionUnitId"] = unit, ["SessionId"] = Guid.NewGuid() });
+            var repository = ServiceProvider.GetRequiredService<ISessionUnitSettingRepository>();
+            var sent = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
+            await repository.UpdateLastSendsAsync([(unit, 12L, sent), (unit, 10L, sent.AddMinutes(1))], default);
+            await repository.UpdateLastSendsAsync([(unit, 11L, sent.AddMinutes(2))], default);
+            await repository.UpdateLastSendsAsync([(unit, 12L, sent.AddMinutes(3))], default);
+
+            var stored = await db.SessionUnitSetting.AsNoTracking().SingleAsync(x => x.SessionUnitId == unit);
+            Assert.Equal(12L, stored.LastSendMessageId);
+            Assert.Equal(sent, stored.LastSendTime);
+        });
+    }
+
     [Fact]
     public async Task Ranges_and_single_writes_share_one_counter_and_rollback_reuses_the_range()
     {

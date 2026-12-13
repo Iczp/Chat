@@ -19,7 +19,11 @@ public class SessionUnitSettingRepository(
 {
     protected IClock Clock { get; } = clock;
 
-    public async Task<int> UpdateLastSendMessageAsync(Guid senderSessionUnitId, long lastSendMessageId, DateTime lastSendTime)
+    public Task<int> UpdateLastSendMessageAsync(Guid senderSessionUnitId, long lastSendMessageId, DateTime lastSendTime)
+        => UpdateLastSendMessageAsync(senderSessionUnitId, lastSendMessageId, lastSendTime, GetCancellationToken());
+
+    private async Task<int> UpdateLastSendMessageAsync(Guid senderSessionUnitId, long lastSendMessageId,
+        DateTime lastSendTime, CancellationToken cancellationToken)
     {
         var context = await GetDbContextAsync();
         return await context.SessionUnitSetting
@@ -28,7 +32,7 @@ public class SessionUnitSettingRepository(
             .ExecuteUpdateAsync(s => s
                 .SetProperty(b => b.LastModificationTime, b => Clock.Now)
                 .SetProperty(b => b.LastSendMessageId, b => lastSendMessageId)
-                .SetProperty(b => b.LastSendTime, b => lastSendTime), GetCancellationToken());
+                .SetProperty(b => b.LastSendTime, b => lastSendTime), cancellationToken);
     }
 
     public async Task UpdateLastSendsAsync(IReadOnlyList<(Guid Unit, long Id, DateTime Time)> sends,
@@ -37,10 +41,10 @@ public class SessionUnitSettingRepository(
         if (sends.Count == 0) return;
         var context = await GetDbContextAsync();
         var latest = sends.GroupBy(x => x.Unit).Select(g => g.MaxBy(x => x.Id)).ToList();
-        if (!context.Database.IsSqlServer())
+        if (latest.Count == 1 || !context.Database.IsSqlServer())
         {
             foreach (var (unit, id, time) in latest)
-                await UpdateLastSendMessageAsync(unit, id, time);
+                await UpdateLastSendMessageAsync(unit, id, time, cancellationToken);
             return;
         }
 
