@@ -31,7 +31,7 @@ public class EfCoreSnowflakeNodeLeaseStore(
     {
         if (string.IsNullOrWhiteSpace(ownerInstance))
             throw new ArgumentException("Owner instance is required.", nameof(ownerInstance));
-        if (leaseDuration <= TimeSpan.Zero)
+        if (leaseDuration < TimeSpan.FromMilliseconds(1))
             throw new ArgumentOutOfRangeException(nameof(leaseDuration), "Lease duration must be positive.");
 
         for (var attempt = 1; ; attempt++)
@@ -45,7 +45,7 @@ public class EfCoreSnowflakeNodeLeaseStore(
 
                 var reusable = await db.SnowflakeNodeLease
                     .AsNoTracking()
-                    .Where(x => x.IsReleased || x.ReservedUntilUtcMs < nowMs)
+                    .Where(x => x.ReservedUntilUtcMs < nowMs)
                     .OrderBy(x => x.ReservedUntilUtcMs)
                     .ThenBy(x => x.WorkerId)
                     .Select(x => new { x.WorkerId, x.LeaseEpoch, x.ReservedUntilUtcMs })
@@ -118,6 +118,8 @@ public class EfCoreSnowflakeNodeLeaseStore(
         using var uow = unitOfWorkManager.Begin(requiresNew: true, isTransactional: true);
         var db = await dbContextProvider.GetDbContextAsync();
         var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (leaseDuration < TimeSpan.FromMilliseconds(1))
+            throw new ArgumentOutOfRangeException(nameof(leaseDuration));
         var newUntil = nowMs + (long)leaseDuration.TotalMilliseconds;
 
         var rows = await db.SnowflakeNodeLease
@@ -134,8 +136,12 @@ public class EfCoreSnowflakeNodeLeaseStore(
             throw new InvalidOperationException($"Snowflake node lease renewal failed for WorkerId={workerId}, Epoch={leaseEpoch}.");
         }
 
+        var reservedUntil = await db.SnowflakeNodeLease.AsNoTracking()
+            .Where(x => x.WorkerId == workerId)
+            .Select(x => x.ReservedUntilUtcMs)
+            .SingleAsync(cancellationToken);
         await uow.CompleteAsync(cancellationToken);
-        return new SnowflakeLeaseGrant(workerId, leaseEpoch, nowMs, newUntil);
+        return new SnowflakeLeaseGrant(workerId, leaseEpoch, nowMs, reservedUntil);
     }
 
     public virtual async Task ReleaseAsync(
@@ -152,7 +158,7 @@ public class EfCoreSnowflakeNodeLeaseStore(
             .Where(x => x.WorkerId == workerId && x.LeaseEpoch == leaseEpoch && x.OwnerInstance == ownerInstance)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(x => x.IsReleased, true)
-                .SetProperty(x => x.ReservedUntilUtcMs, nowMs)
+                // Keep the full reserved range fenced even after graceful shutdown.
                 .SetProperty(x => x.LastHeartbeatUtcMs, nowMs),
                 cancellationToken);
 

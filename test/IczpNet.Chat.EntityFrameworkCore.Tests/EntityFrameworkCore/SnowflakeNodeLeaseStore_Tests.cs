@@ -1,5 +1,6 @@
 using System;
 using System.Threading.Tasks;
+using System.Linq;
 using IczpNet.Chat.MessageSections.Messages;
 using Microsoft.EntityFrameworkCore;
 using Volo.Abp.EntityFrameworkCore;
@@ -45,7 +46,17 @@ CREATE TABLE IF NOT EXISTS Chat_SnowflakeNodeLease (
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             store.RenewAsync(grant1.WorkerId, grant1.LeaseEpoch, "pod-a", TimeSpan.FromMinutes(1)));
 
-        // Re-acquiring after graceful release should reuse WorkerId 0 with incremented epoch and non-overlapping ReservedFromUtcMs
+        // A released node may have generated IDs ahead of the local clock.
+        var next = await store.AcquireAsync("pod-d", TimeSpan.FromMinutes(1));
+        Assert.NotEqual(grant1.WorkerId, next.WorkerId);
+        await WithUnitOfWorkAsync(async () =>
+        {
+            var db = await GetRequiredService<IDbContextProvider<ChatDbContext>>().GetDbContextAsync();
+            var reserved = await db.SnowflakeNodeLease.AsNoTracking().SingleAsync(x => x.WorkerId == grant1.WorkerId);
+            Assert.Equal(renewed1.ReservedUntilUtcMs, reserved.ReservedUntilUtcMs);
+            await db.SnowflakeNodeLease.Where(x => x.WorkerId == grant1.WorkerId)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.ReservedUntilUtcMs, 0L));
+        });
         var grant1Reacquired = await store.AcquireAsync("pod-c", TimeSpan.FromMinutes(1));
         Assert.Equal(0, grant1Reacquired.WorkerId);
         Assert.Equal(2L, grant1Reacquired.LeaseEpoch);

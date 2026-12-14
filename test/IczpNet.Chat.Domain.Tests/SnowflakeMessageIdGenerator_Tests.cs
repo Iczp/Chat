@@ -91,4 +91,27 @@ public class SnowflakeMessageIdGenerator_Tests
         generator.RevokeLease();
         Assert.Throws<InvalidOperationException>(() => generator.NextId());
     }
+
+    [Fact]
+    public void Exhausted_sequence_cannot_cross_lease_or_wrap_after_failure()
+    {
+        var start = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var calls = 0;
+        var generator = new SnowflakeMessageIdGenerator(
+            new MessageSnowflakeOptions { LeaseUpperBoundUtcMs = start },
+            () => ++calls <= 4097 ? start : start + 1);
+        for (var i = 0; i < 4096; i++) generator.NextId();
+        Assert.Throws<InvalidOperationException>(() => generator.NextId());
+        calls = 4096;
+        Assert.Throws<InvalidOperationException>(() => generator.NextId());
+    }
+
+    [Fact]
+    public void Timestamp_overflow_is_rejected()
+    {
+        var options = new MessageSnowflakeOptions();
+        var epoch = new DateTimeOffset(options.EpochUtc).ToUnixTimeMilliseconds();
+        var generator = new SnowflakeMessageIdGenerator(options, () => epoch + (1L << 41));
+        Assert.Throws<InvalidOperationException>(() => generator.NextId());
+    }
 }

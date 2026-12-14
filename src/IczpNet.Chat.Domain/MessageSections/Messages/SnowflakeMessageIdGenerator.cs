@@ -62,6 +62,8 @@ public class SnowflakeMessageIdGenerator : IMessageIdGenerator, ISingletonDepend
         ValidateWorkerId(workerId);
         lock (_gate)
         {
+            if (reservedFromUtcMs > reservedUntilUtcMs)
+                throw new ArgumentOutOfRangeException(nameof(reservedUntilUtcMs));
             if (leaseEpoch < _leaseEpoch)
             {
                 throw new InvalidOperationException(
@@ -125,19 +127,21 @@ public class SnowflakeMessageIdGenerator : IMessageIdGenerator, ISingletonDepend
                 currentRelative = _lastTimestamp;
             }
 
-            if (currentRelative == _lastTimestamp)
+            // Publish state only after validation. A failed wait must not wrap the
+            // sequence back to zero in a millisecond that is already exhausted.
+            var sequence = currentRelative == _lastTimestamp ? _sequence + 1 : 0L;
+            if (sequence > MaxSequence)
             {
-                _sequence = (_sequence + 1) & MaxSequence;
-                if (_sequence == 0)
-                {
-                    currentRelative = WaitNextMillisecond(_lastTimestamp);
-                }
-            }
-            else
-            {
-                _sequence = 0L;
+                currentRelative = WaitNextMillisecond(_lastTimestamp);
+                sequence = 0;
             }
 
+            ValidateLeaseUpperBound(_epochMs + currentRelative);
+            if (currentRelative >= (1L << 41))
+                throw new InvalidOperationException("Snowflake timestamp exhausted.");
+            if (currentRelative == 0 && _workerId == 0 && sequence == 0)
+                sequence = 1;
+            _sequence = sequence;
             _lastTimestamp = currentRelative;
             return (currentRelative << TimestampShift)
                    | ((long)_workerId << WorkerShift)
@@ -147,6 +151,7 @@ public class SnowflakeMessageIdGenerator : IMessageIdGenerator, ISingletonDepend
 
     private long WaitNextMillisecond(long lastTimestamp)
     {
+        var started = Environment.TickCount64;
         var relative = _utcNowMsProvider() - _epochMs;
         while (relative <= lastTimestamp)
         {
@@ -157,6 +162,8 @@ public class SnowflakeMessageIdGenerator : IMessageIdGenerator, ISingletonDepend
                     $"Clock moved backwards by {drift} ms while waiting next millisecond.");
             }
 
+            if (Environment.TickCount64 - started >= 1000)
+                throw new InvalidOperationException("Snowflake clock did not advance.");
             Thread.Yield();
             var nowMs = _utcNowMsProvider();
             ValidateLeaseUpperBound(nowMs);
