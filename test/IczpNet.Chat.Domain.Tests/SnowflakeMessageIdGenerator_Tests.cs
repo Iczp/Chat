@@ -83,5 +83,12 @@ public class SnowflakeMessageIdGenerator_Tests
         Assert.True(generator.NextId() > 0);
         nowMs = baseMs + 1;
         Assert.Throws<InvalidOperationException>(() => generator.NextId());
+
+        generator.ApplyLease(workerId: 9, leaseEpoch: 2, reservedFromUtcMs: baseMs + 2, reservedUntilUtcMs: baseMs + 100);
+        nowMs = baseMs + 5;
+        Assert.True(generator.NextId() > 0);
+
+        generator.RevokeLease();
+        Assert.Throws<InvalidOperationException>(() => generator.NextId());
     }
 }

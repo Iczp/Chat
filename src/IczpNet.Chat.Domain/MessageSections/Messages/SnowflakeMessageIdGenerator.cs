@@ -21,11 +21,13 @@ public class SnowflakeMessageIdGenerator : IMessageIdGenerator, ISingletonDepend
 
     private readonly object _gate = new();
     private readonly long _epochMs;
-    private readonly int _workerId;
     private readonly long _maxBackwardDriftMs;
-    private readonly long? _leaseUpperBoundUtcMs;
     private readonly Func<long> _utcNowMsProvider;
 
+    private int _workerId;
+    private long _leaseEpoch;
+    private long? _leaseUpperBoundUtcMs;
+    private bool _leaseRevoked;
     private long _lastTimestamp = -1L;
     private long _sequence;
 
@@ -40,11 +42,7 @@ public class SnowflakeMessageIdGenerator : IMessageIdGenerator, ISingletonDepend
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(utcNowMsProvider);
 
-        if (options.WorkerId is < 0 or > MaxWorkerId)
-        {
-            throw new ArgumentOutOfRangeException(nameof(options.WorkerId),
-                $"Snowflake WorkerId must be between 0 and {MaxWorkerId}.");
-        }
+        ValidateWorkerId(options.WorkerId);
 
         if (options.MaxBackwardDriftMs < 0)
         {
@@ -57,6 +55,48 @@ public class SnowflakeMessageIdGenerator : IMessageIdGenerator, ISingletonDepend
         _maxBackwardDriftMs = options.MaxBackwardDriftMs;
         _leaseUpperBoundUtcMs = options.LeaseUpperBoundUtcMs;
         _utcNowMsProvider = utcNowMsProvider;
+    }
+
+    public void ApplyLease(int workerId, long leaseEpoch, long reservedFromUtcMs, long reservedUntilUtcMs)
+    {
+        ValidateWorkerId(workerId);
+        lock (_gate)
+        {
+            if (leaseEpoch < _leaseEpoch)
+            {
+                throw new InvalidOperationException(
+                    $"Cannot apply stale lease epoch {leaseEpoch} (current {_leaseEpoch}).");
+            }
+
+            _workerId = workerId;
+            _leaseEpoch = leaseEpoch;
+            _leaseUpperBoundUtcMs = reservedUntilUtcMs;
+            _leaseRevoked = false;
+
+            var minRelative = reservedFromUtcMs - _epochMs;
+            if (minRelative > _lastTimestamp)
+            {
+                _lastTimestamp = minRelative;
+                _sequence = 0L;
+            }
+        }
+    }
+
+    public void RevokeLease()
+    {
+        lock (_gate)
+        {
+            _leaseRevoked = true;
+        }
+    }
+
+    private static void ValidateWorkerId(int workerId)
+    {
+        if (workerId is < 0 or > MaxWorkerId)
+        {
+            throw new ArgumentOutOfRangeException(nameof(workerId),
+                $"Snowflake WorkerId must be between 0 and {MaxWorkerId}.");
+        }
     }
 
     public long NextId()
@@ -128,6 +168,11 @@ public class SnowflakeMessageIdGenerator : IMessageIdGenerator, ISingletonDepend
 
     private void ValidateLeaseUpperBound(long utcNowMs)
     {
+        if (_leaseRevoked)
+        {
+            throw new InvalidOperationException("Snowflake generator lease has been revoked.");
+        }
+
         if (_leaseUpperBoundUtcMs.HasValue && utcNowMs > _leaseUpperBoundUtcMs.Value)
         {
             throw new InvalidOperationException(

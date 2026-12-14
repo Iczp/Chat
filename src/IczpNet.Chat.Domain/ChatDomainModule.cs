@@ -114,6 +114,8 @@ public class ChatDomainModule : AbpModule
             options.DurableCallCenterDispatchEnabled = messages.GetValue<bool>(nameof(MessageOptions.DurableCallCenterDispatchEnabled));
             options.DurableDeveloperDispatchEnabled = messages.GetValue<bool>(nameof(MessageOptions.DurableDeveloperDispatchEnabled));
             options.ChangeSyncV2Enabled = messages.GetValue(nameof(MessageOptions.ChangeSyncV2Enabled), options.ChangeSyncV2Enabled);
+            options.UseSnowflakeMessageId = messages.GetValue(nameof(MessageOptions.UseSnowflakeMessageId), options.UseSnowflakeMessageId);
+            options.DisableSendPreLock = messages.GetValue(nameof(MessageOptions.DisableSendPreLock), options.DisableSendPreLock);
             options.ChangeSyncV2Generation = messages[nameof(MessageOptions.ChangeSyncV2Generation)] ?? options.ChangeSyncV2Generation;
             options.ReadCacheBatchSize = messages.GetValue(nameof(MessageOptions.ReadCacheBatchSize), options.ReadCacheBatchSize);
             options.ReadCacheMaxBatches = messages.GetValue(nameof(MessageOptions.ReadCacheMaxBatches), options.ReadCacheMaxBatches);

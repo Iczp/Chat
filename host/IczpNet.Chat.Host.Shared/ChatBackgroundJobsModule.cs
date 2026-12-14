@@ -48,5 +48,6 @@ public class ChatBackgroundJobsModule : AbpModule
             options.RetryCount = configuration.GetValue("Quartz:RetryCount", 10);
             options.RetryIntervalMillisecond = configuration.GetValue("Quartz:RetryIntervalMilliseconds", 3000);
         });
+        context.Services.AddHostedService<SnowflakeLeaseHostedService>();
     }
 }

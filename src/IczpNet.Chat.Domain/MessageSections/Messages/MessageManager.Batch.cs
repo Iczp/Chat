@@ -35,6 +35,7 @@ public partial class MessageManager
         var key = (CurrentTenant.Id, sessionId, item.Message.CreatorId.HasValue);
         MessageBatch batch;
         Task predecessor = null;
+        PendingMessage duplicateItem = null;
         lock (BatchGate)
         {
             if (!Tails.TryGetValue(key, out batch) || batch.Sealed)
@@ -42,8 +43,27 @@ public partial class MessageManager
                 predecessor = batch?.Released.Task ?? Task.Delay(12);
                 Tails[key] = batch = new MessageBatch();
             }
-            batch.Items.Add(item);
-            if (batch.Items.Count >= MaxBatchSize) batch.Sealed = true;
+
+            if (!string.IsNullOrEmpty(item.Message.ClientMessageId))
+            {
+                duplicateItem = batch.Items.FirstOrDefault(x =>
+                    x.Sender.Id == item.Sender.Id &&
+                    string.Equals(x.Message.ClientMessageId, item.Message.ClientMessageId, StringComparison.Ordinal));
+            }
+
+            if (duplicateItem == null)
+            {
+                batch.Items.Add(item);
+                if (batch.Items.Count >= MaxBatchSize) batch.Sealed = true;
+            }
+        }
+
+        if (duplicateItem != null)
+        {
+            await batch.Completion.Task;
+            item.Message.SetId(duplicateItem.Message.Id);
+            item.Message.SetSessionSeq(duplicateItem.Message.SessionSeq);
+            return;
         }
 
         if (predecessor != null)
