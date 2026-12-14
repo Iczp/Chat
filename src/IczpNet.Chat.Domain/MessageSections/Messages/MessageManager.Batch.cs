@@ -141,11 +141,14 @@ public partial class MessageManager
         var bound = timer.ElapsedMilliseconds;
 
         await SessionRepository.UpdateLastMessageIdAsync(sessionId, last.Id);
-        if (items.Count == 1)
-            await SessionUnitSettingRepository.UpdateLastSendMessageAsync(first.Sender.Id, last.Id, last.CreationTime);
-        else
-            await SessionUnitSettingRepository.UpdateLastSendsAsync(
-                items.Select(x => (x.Sender.Id, x.Message.Id, x.Message.CreationTime)).ToList(), token);
+        if (ownedUnit == null)
+        {
+            if (items.Count == 1)
+                await SessionUnitSettingRepository.UpdateLastSendMessageAsync(first.Sender.Id, last.Id, last.CreationTime);
+            else
+                await SessionUnitSettingRepository.UpdateLastSendsAsync(
+                    items.Select(x => (x.Sender.Id, x.Message.Id, x.Message.CreationTime)).ToList(), token);
+        }
         foreach (var item in items)
         {
             await UpdateQuoteCountAsync(item.Message.QuotePath);
@@ -193,13 +196,30 @@ public partial class MessageManager
         {
             try
             {
+                using (var uow = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: true))
+                {
+                    if (snapshotItems.Length == 1)
+                    {
+                        var single = snapshotItems[0];
+                        await SessionUnitSettingRepository.UpdateLastSendMessageAsync(
+                            single.Sender.Id, single.Message.Id, single.Message.CreationTime);
+                    }
+                    else
+                    {
+                        await SessionUnitSettingRepository.UpdateLastSendsAsync(
+                            snapshotItems.Select(x => (x.Sender.Id, x.Message.Id, x.Message.CreationTime)).ToList(),
+                            CancellationToken.None);
+                    }
+                    await uow.CompleteAsync(CancellationToken.None);
+                }
+
                 await Task.WhenAll(snapshotItems.Select(x => SetCacheInternalAsync(x.Message, x.Sender, x.Snapshot, null,
                     cleanupOnRollback ? false : null, false, CancellationToken.None, ReferenceEquals(x.Message, last))));
                 await Task.WhenAll(snapshotItems.Select(x => SessionUnitCacheManager.UpdateLastMessageAsync(x.Sender, x.Message)));
             }
             catch (Exception ex)
             {
-                Logger.LogWarning(ex, "Post-commit cache update failed for session {SessionId} (LastMessageId={LastId}).",
+                Logger.LogWarning(ex, "Post-commit cache/last-send update failed for session {SessionId} (LastMessageId={LastId}).",
                     last.SessionId, last.Id);
             }
         });
