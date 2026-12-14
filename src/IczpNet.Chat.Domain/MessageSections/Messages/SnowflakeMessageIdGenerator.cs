@@ -1,0 +1,137 @@
+using System;
+using System.Threading;
+using IczpNet.Chat.Options;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using Volo.Abp.DependencyInjection;
+
+namespace IczpNet.Chat.MessageSections.Messages;
+
+/// <summary>
+/// 基于 Snowflake（41 位 UTC 相对毫秒 + 10 位节点 + 12 位毫秒内序列）的消息 ID 生成器
+/// </summary>
+public class SnowflakeMessageIdGenerator : IMessageIdGenerator, ISingletonDependency
+{
+    private const int WorkerBits = 10;
+    private const int SequenceBits = 12;
+    private const int MaxWorkerId = (1 << WorkerBits) - 1;
+    private const long MaxSequence = (1L << SequenceBits) - 1;
+    private const int WorkerShift = SequenceBits;
+    private const int TimestampShift = WorkerBits + SequenceBits;
+
+    private readonly object _gate = new();
+    private readonly long _epochMs;
+    private readonly int _workerId;
+    private readonly long _maxBackwardDriftMs;
+    private readonly long? _leaseUpperBoundUtcMs;
+    private readonly Func<long> _utcNowMsProvider;
+
+    private long _lastTimestamp = -1L;
+    private long _sequence;
+
+    [ActivatorUtilitiesConstructor]
+    public SnowflakeMessageIdGenerator(IOptions<MessageSnowflakeOptions> options)
+        : this(options.Value, () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+    {
+    }
+
+    public SnowflakeMessageIdGenerator(MessageSnowflakeOptions options, Func<long> utcNowMsProvider)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(utcNowMsProvider);
+
+        if (options.WorkerId is < 0 or > MaxWorkerId)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options.WorkerId),
+                $"Snowflake WorkerId must be between 0 and {MaxWorkerId}.");
+        }
+
+        if (options.MaxBackwardDriftMs < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options.MaxBackwardDriftMs),
+                "MaxBackwardDriftMs must be non-negative.");
+        }
+
+        _epochMs = new DateTimeOffset(DateTime.SpecifyKind(options.EpochUtc, DateTimeKind.Utc)).ToUnixTimeMilliseconds();
+        _workerId = options.WorkerId;
+        _maxBackwardDriftMs = options.MaxBackwardDriftMs;
+        _leaseUpperBoundUtcMs = options.LeaseUpperBoundUtcMs;
+        _utcNowMsProvider = utcNowMsProvider;
+    }
+
+    public long NextId()
+    {
+        lock (_gate)
+        {
+            var nowMs = _utcNowMsProvider();
+            ValidateLeaseUpperBound(nowMs);
+
+            var currentRelative = nowMs - _epochMs;
+            if (currentRelative < 0)
+            {
+                throw new InvalidOperationException("Current UTC time is earlier than configured Snowflake epoch.");
+            }
+
+            if (currentRelative < _lastTimestamp)
+            {
+                var drift = _lastTimestamp - currentRelative;
+                if (drift > _maxBackwardDriftMs)
+                {
+                    throw new InvalidOperationException(
+                        $"Clock moved backwards by {drift} ms, exceeding tolerance {_maxBackwardDriftMs} ms.");
+                }
+
+                // Small NTP drift within tolerance: advance logically using _lastTimestamp.
+                currentRelative = _lastTimestamp;
+            }
+
+            if (currentRelative == _lastTimestamp)
+            {
+                _sequence = (_sequence + 1) & MaxSequence;
+                if (_sequence == 0)
+                {
+                    currentRelative = WaitNextMillisecond(_lastTimestamp);
+                }
+            }
+            else
+            {
+                _sequence = 0L;
+            }
+
+            _lastTimestamp = currentRelative;
+            return (currentRelative << TimestampShift)
+                   | ((long)_workerId << WorkerShift)
+                   | _sequence;
+        }
+    }
+
+    private long WaitNextMillisecond(long lastTimestamp)
+    {
+        var relative = _utcNowMsProvider() - _epochMs;
+        while (relative <= lastTimestamp)
+        {
+            var drift = lastTimestamp - relative;
+            if (drift > _maxBackwardDriftMs)
+            {
+                throw new InvalidOperationException(
+                    $"Clock moved backwards by {drift} ms while waiting next millisecond.");
+            }
+
+            Thread.Yield();
+            var nowMs = _utcNowMsProvider();
+            ValidateLeaseUpperBound(nowMs);
+            relative = nowMs - _epochMs;
+        }
+
+        return relative;
+    }
+
+    private void ValidateLeaseUpperBound(long utcNowMs)
+    {
+        if (_leaseUpperBoundUtcMs.HasValue && utcNowMs > _leaseUpperBoundUtcMs.Value)
+        {
+            throw new InvalidOperationException(
+                $"Snowflake generator lease expired at {_leaseUpperBoundUtcMs.Value} (current {utcNowMs}).");
+        }
+    }
+}

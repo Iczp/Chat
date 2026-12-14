@@ -86,6 +86,12 @@ public partial class MessageManager
             return Task.CompletedTask;
         });
         token.ThrowIfCancellationRequested();
+        if (items.Count > 1 && items[0].Message.Id > 0)
+        {
+            items.Sort((a, b) => a.Message.Id.CompareTo(b.Message.Id));
+            first = items[0];
+            last = items[^1].Message;
+        }
         var upper = items.Count == 1
             ? await SessionRepository.UpdateLastMessageSeqAsync(sessionId, token)
             : await SessionRepository.AllocateMessageRangeAsync(sessionId, items.Count, token);

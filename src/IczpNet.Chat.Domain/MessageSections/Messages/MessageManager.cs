@@ -94,6 +94,7 @@ public partial class MessageManager(
     protected IJsonSerializer JsonSerializer { get; } = jsonSerializer;
     protected IRepository<MessageReminder> MessageReminderRepository { get; } = messageReminderRepository;
     protected ISessionGenerator SessionGenerator { get; } = sessionGenerator;
+    protected IMessageIdGenerator MessageIdGenerator => LazyServiceProvider.LazyGetRequiredService<IMessageIdGenerator>();
     protected virtual DistributedCacheEntryOptions CacheOptions => Config.CacheOptions;
 
     /// <summary>
@@ -516,6 +517,11 @@ public partial class MessageManager(
             //SessionKey = "",
 
         };
+        if (Config.UseSnowflakeMessageId)
+        {
+            var messageId = MessageIdGenerator.NextId();
+            message.SetId(messageId);
+        }
 
         message.SetShortId(shortId: ShortIdGenerator.Create());
 

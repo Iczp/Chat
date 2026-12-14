@@ -632,7 +632,12 @@ public static class ChatDbContextModelCreatingExtensions
         });
         builder.Entity<Message>(b =>
             {
-            b.HasIndex(message => new { message.SenderSessionUnitId, message.ClientMessageId })
+                if (ChatDbProperties.UseSnowflakeMessageId)
+                {
+                    b.Property(x => x.Id).ValueGeneratedNever();
+                }
+
+                b.HasIndex(message => new { message.SenderSessionUnitId, message.ClientMessageId })
                 .HasDatabaseName(MessageRepository.ClientMessageIdIndexName)
                 .IsUnique()
                 .HasFilter("[SenderSessionUnitId] IS NOT NULL AND [ClientMessageId] IS NOT NULL");

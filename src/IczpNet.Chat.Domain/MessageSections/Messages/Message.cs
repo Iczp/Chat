@@ -58,6 +58,8 @@ public partial class Message : BaseEntity<long>, ISessionId, IHasEntityVersion
         MessageChangeId = changeId;
     }
 
+    internal void SetId(long id) => Id = id;
+
     internal void SetChangeSeq(long version)
     {
         SetSyncVersion(version);
