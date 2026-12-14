@@ -38,9 +38,10 @@ public class MessageRepository(IDbContextProvider<ChatDbContext> dbContextProvid
         var links = new List<(Message Owner, MessageFollower Link)>();
         if (autoSave && context.Database.IsSqlServer() && context.Database.CurrentTransaction != null &&
             batch.Sum(x => x.MessageFollowerList.Count) >= 42 &&
-            batch.All(m => m.Id == 0 && m.MessageFollowerList.All(f => f.MessageId == 0 &&
-                f.SessionUnit == null && f.ExtraProperties.Count == 0 && f.CreationTime == default &&
-                !f.CreatorId.HasValue && !f.LastModificationTime.HasValue && !f.LastModifierId.HasValue)))
+            batch.All(m => m.Id >= 0 && context.Entry(m).State == EntityState.Detached &&
+                m.MessageFollowerList.All(f => (f.MessageId == 0 || f.MessageId == m.Id) &&
+                    f.SessionUnit == null && f.ExtraProperties.Count == 0 && f.CreationTime == default &&
+                    !f.CreatorId.HasValue && !f.LastModificationTime.HasValue && !f.LastModifierId.HasValue)))
         {
             foreach (var message in batch)
             {
