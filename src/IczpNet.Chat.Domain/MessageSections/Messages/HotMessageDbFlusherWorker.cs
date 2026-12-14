@@ -180,7 +180,7 @@ public sealed class HotMessageDbFlusherWorker(
                 if (toInsert.Count > 0)
                 {
                     await messageRepo.InsertManyAsync(toInsert, autoSave: true, cancellationToken: cancellationToken);
-                    await sessionRepo.UpdateLastMessageIdAsync(sessionId, lastId, maxSeq, cancellationToken);
+                    await sessionRepo.AdvanceLastMessageStateAsync(sessionId, maxSeq, lastId, cancellationToken);
                     await settingRepo.UpdateLastSendsAsync(
                         batch.Where(x => x.SenderSessionUnitId.HasValue)
                             .GroupBy(x => x.SenderSessionUnitId!.Value)

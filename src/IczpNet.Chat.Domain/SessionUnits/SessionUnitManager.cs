@@ -635,9 +635,27 @@ public class SessionUnitManager(
 
         if (!isNullOrZero)
         {
-            var message = await MessageReadOnlyRepository.GetAsync(lastMessageId);
+            var message = await MessageReadOnlyRepository.FindAsync(lastMessageId);
+            Guid? messageSessionId = message?.SessionId;
+            if (!messageSessionId.HasValue)
+            {
+                var hotStore = LazyServiceProvider.LazyGetService<IczpNet.Chat.MessageSections.Messages.IHotMessageWindowStore>();
+                if (hotStore != null)
+                {
+                    var hot = await hotStore.GetHotByIdsAsync([lastMessageId]);
+                    if (hot.TryGetValue(lastMessageId, out var hotItem))
+                    {
+                        messageSessionId = hotItem.SessionId;
+                    }
+                }
+            }
 
-            Assert.If(entity.SessionId != message.SessionId, $"Not in same session,messageId:{messageId}");
+            if (!messageSessionId.HasValue)
+            {
+                throw new Volo.Abp.Domain.Entities.EntityNotFoundException(typeof(Message), lastMessageId);
+            }
+
+            Assert.If(entity.SessionId != messageSessionId.Value, $"Not in same session,messageId:{messageId}");
         }
 
         if (entity.Setting.ReadMessageId > lastMessageId ||

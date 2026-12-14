@@ -55,6 +55,38 @@ public class SessionRepository(IDbContextProvider<ChatDbContext> dbContextProvid
         return affected;
     }
 
+    public virtual async Task<int> AdvanceLastMessageStateAsync(
+        Guid sessionId,
+        long lastMessageSeq,
+        long lastMessageId,
+        CancellationToken cancellationToken = default)
+    {
+        var context = await GetDbContextAsync();
+        var now = Clock.Now;
+        var affected = await context.Session
+            .Where(x => x.Id == sessionId && x.LastMessageSeq < lastMessageSeq)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(b => b.LastModificationTime, now)
+                .SetProperty(b => b.LastMessageSeq, lastMessageSeq)
+                .SetProperty(b => b.LastMessageId, lastMessageId),
+                cancellationToken);
+
+        if (affected == 1)
+        {
+            foreach (var entry in context.ChangeTracker.Entries<Session>().Where(x => x.Entity.Id == sessionId).ToList())
+            {
+                entry.Property(x => x.LastMessageSeq).CurrentValue = lastMessageSeq;
+                entry.Property(x => x.LastMessageSeq).OriginalValue = lastMessageSeq;
+                entry.Property(x => x.LastMessageSeq).IsModified = false;
+                entry.Property(x => x.LastMessageId).CurrentValue = lastMessageId;
+                entry.Property(x => x.LastMessageId).OriginalValue = lastMessageId;
+                entry.Property(x => x.LastMessageId).IsModified = false;
+            }
+        }
+
+        return affected;
+    }
+
     public Task<long> UpdateLastMessageSeqAsync(Guid sessionId, CancellationToken cancellationToken = default)
         => AllocateMessageRangeAsync(sessionId, 1, cancellationToken);
 
