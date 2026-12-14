@@ -116,12 +116,9 @@ public partial class MessageManager
             first = items[0];
             last = items[^1].Message;
         }
-        var preassignedLastId = last.Id > 0 ? last.Id : (long?)null;
-        var upper = preassignedLastId.HasValue
-            ? await SessionRepository.AllocateMessageRangeAsync(sessionId, items.Count, preassignedLastId, token)
-            : (items.Count == 1
-                ? await SessionRepository.UpdateLastMessageSeqAsync(sessionId, token)
-                : await SessionRepository.AllocateMessageRangeAsync(sessionId, items.Count, token));
+        var upper = items.Count == 1
+            ? await SessionRepository.UpdateLastMessageSeqAsync(sessionId, token)
+            : await SessionRepository.AllocateMessageRangeAsync(sessionId, items.Count, token);
         for (var i = 0; i < items.Count; i++)
             items[i].Message.SetSessionSeq(upper - items.Count + i + 1);
         var allocated = timer.ElapsedMilliseconds;
@@ -143,10 +140,7 @@ public partial class MessageManager
             await BindAttachmentsAfterInsertAsync(item.Message, item.Content);
         var bound = timer.ElapsedMilliseconds;
 
-        if (!preassignedLastId.HasValue)
-        {
-            await SessionRepository.UpdateLastMessageIdAsync(sessionId, last.Id);
-        }
+        await SessionRepository.UpdateLastMessageIdAsync(sessionId, last.Id);
         if (items.Count == 1)
             await SessionUnitSettingRepository.UpdateLastSendMessageAsync(first.Sender.Id, last.Id, last.CreationTime);
         else

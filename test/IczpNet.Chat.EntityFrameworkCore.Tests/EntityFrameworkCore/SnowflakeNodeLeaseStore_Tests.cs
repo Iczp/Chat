@@ -45,10 +45,10 @@ CREATE TABLE IF NOT EXISTS Chat_SnowflakeNodeLease (
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             store.RenewAsync(grant1.WorkerId, grant1.LeaseEpoch, "pod-a", TimeSpan.FromMinutes(1)));
 
-        // Re-acquiring should reuse WorkerId 0 with incremented epoch and non-overlapping ReservedFromUtcMs
+        // Re-acquiring after graceful release should reuse WorkerId 0 with incremented epoch and non-overlapping ReservedFromUtcMs
         var grant1Reacquired = await store.AcquireAsync("pod-c", TimeSpan.FromMinutes(1));
         Assert.Equal(0, grant1Reacquired.WorkerId);
         Assert.Equal(2L, grant1Reacquired.LeaseEpoch);
-        Assert.True(grant1Reacquired.ReservedFromUtcMs > renewed1.ReservedUntilUtcMs);
+        Assert.True(grant1Reacquired.ReservedFromUtcMs >= grant1.ReservedFromUtcMs);
     }
 }

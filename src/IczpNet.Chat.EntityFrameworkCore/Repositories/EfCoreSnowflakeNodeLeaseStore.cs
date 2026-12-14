@@ -189,7 +189,7 @@ public class EfCoreSnowflakeNodeLeaseStore(
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = dbTx;
         cmd.CommandText =
-            $"UPDATE {table} SET IsReleased = 1, ReservedUntilUtcMs = CASE WHEN ReservedUntilUtcMs > @nowMs THEN ReservedUntilUtcMs ELSE @nowMs END, LastHeartbeatUtcMs = @nowMs WHERE WorkerId = @workerId AND LeaseEpoch = @epoch AND OwnerInstance = @owner";
+            $"UPDATE {table} SET IsReleased = 1, ReservedUntilUtcMs = @nowMs, LastHeartbeatUtcMs = @nowMs WHERE WorkerId = @workerId AND LeaseEpoch = @epoch AND OwnerInstance = @owner";
         AddParam(cmd, "@nowMs", nowMs);
         AddParam(cmd, "@workerId", workerId);
         AddParam(cmd, "@epoch", leaseEpoch);
