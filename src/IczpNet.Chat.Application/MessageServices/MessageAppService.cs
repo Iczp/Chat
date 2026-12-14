@@ -509,6 +509,12 @@ public partial class MessageAppService(
     /// <returns></returns>
     public async Task<ExtraPagedResultDto<MessageFastDto>> GetLatestAsync(MessageGetLatestInput input)
     {
+        if (input.AfterSeq.HasValue || input.ThroughSeq.HasValue)
+        {
+            Assert.If((input.AfterSeq ?? 0) < 0, $"参数 {nameof(input.AfterSeq)} 不能小于 0");
+            return await GetAuthoritativeSeqWindowAsync(input.SessionUnitId, input.MaxResultCount, input.AfterSeq, null, input.ThroughSeq, descending: false, input.CompactSenders);
+        }
+
         if (input.Authoritative)
         {
             Assert.If(input.MinMessageId < 0, $"参数 {nameof(input.MinMessageId)} 不能小于 0");
@@ -562,6 +568,12 @@ public partial class MessageAppService(
     /// <returns></returns>
     public async Task<ExtraPagedResultDto<MessageFastDto>> GetHistoryAsync(MessageGetHistoryInput input)
     {
+        if (input.BeforeSeq.HasValue)
+        {
+            Assert.If(input.BeforeSeq.Value < 0, $"参数 {nameof(input.BeforeSeq)} 不能小于 0");
+            return await GetAuthoritativeSeqWindowAsync(input.SessionUnitId, input.MaxResultCount, null, input.BeforeSeq, null, descending: true, input.CompactSenders);
+        }
+
         if (input.Authoritative)
             return await GetAuthoritativeWindowAsync(input.SessionUnitId, input.MaxResultCount, null, input.MaxMessageId, descending: true, input.CompactSenders);
 

@@ -17,9 +17,14 @@ public class MessageGetHistoryInput
     public virtual int MaxResultCount { get; set; } = 20;
 
     /// <summary>
-    /// 最小消息Id
+    /// 最大消息Id
     /// </summary>
     public virtual long? MaxMessageId { get; set; }
+
+    /// <summary>
+    /// 会话内反向分页游标（返回 SessionSeq &lt; BeforeSeq 的消息）
+    /// </summary>
+    public virtual long? BeforeSeq { get; set; }
 
     /// <summary>Read the committed SQL view for a V2 baseline.</summary>
     public bool Authoritative { get; set; }

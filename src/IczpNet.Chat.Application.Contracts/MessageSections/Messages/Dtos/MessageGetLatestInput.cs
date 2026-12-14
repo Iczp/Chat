@@ -21,6 +21,16 @@ public class MessageGetLatestInput
     /// </summary>
     public virtual long MinMessageId { get; set; }
 
+    /// <summary>
+    /// 会话内正向同步游标（返回 SessionSeq &gt; AfterSeq 的消息）
+    /// </summary>
+    public virtual long? AfterSeq { get; set; }
+
+    /// <summary>
+    /// 本次同步冻结的会话序号上界（可选，未传则冻结为当前已提交 LastMessageSeq）
+    /// </summary>
+    public virtual long? ThroughSeq { get; set; }
+
     /// <summary>Read committed SQL visibility and state for a V2 page.</summary>
     public bool Authoritative { get; set; }
 

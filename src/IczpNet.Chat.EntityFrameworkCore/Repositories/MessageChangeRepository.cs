@@ -290,6 +290,89 @@ public class MessageChangeRepository(
         return await ordered.Take(take).ToListAsync(cancellationToken);
     }
 
+    public async Task<MessageSeqWindowResult> ReadWindowBySeqAsync(MessageChangeUnitScope scope,
+        long? afterSeq, long? beforeSeq, long? throughSeq, int take, bool descending,
+        CancellationToken cancellationToken = default)
+    {
+        var db = await GetDbContextAsync();
+        var baseQuery = db.Message.AsNoTracking()
+            .Where(x => x.SessionId == scope.SessionId)
+            .Where(new OwnerMessageSpecification(scope.OwnerId, scope.UnitId).ToExpression());
+
+        if (!descending)
+        {
+            var headSeq = await db.Session.AsNoTracking()
+                .Where(s => s.Id == scope.SessionId)
+                .Select(s => s.LastMessageSeq)
+                .FirstOrDefaultAsync(cancellationToken);
+
+            var frozenUpper = throughSeq.HasValue && throughSeq.Value > 0
+                ? Math.Min(throughSeq.Value, headSeq)
+                : headSeq;
+
+            var startSeq = afterSeq ?? 0L;
+            if (frozenUpper <= startSeq)
+            {
+                return new MessageSeqWindowResult([], startSeq, false, null);
+            }
+
+            var page = await baseQuery
+                .Where(x => x.SessionSeq > startSeq && x.SessionSeq <= frozenUpper)
+                .OrderBy(x => x.SessionSeq)
+                .Take(take + 1)
+                .ToListAsync(cancellationToken);
+
+            var hasMore = page.Count > take;
+            if (hasMore)
+            {
+                page.RemoveAt(page.Count - 1);
+            }
+
+            var scannedThrough = hasMore && page.Count > 0
+                ? page[^1].SessionSeq
+                : frozenUpper;
+            var nextCursor = hasMore && page.Count > 0
+                ? page[^1].SessionSeq
+                : (long?)null;
+
+            return new MessageSeqWindowResult(page, scannedThrough, hasMore, nextCursor);
+        }
+
+        if (beforeSeq.HasValue && beforeSeq.Value > 0)
+        {
+            baseQuery = baseQuery.Where(x => x.SessionSeq < beforeSeq.Value);
+        }
+
+        var descPage = await baseQuery
+            .OrderByDescending(x => x.SessionSeq)
+            .Take(take + 1)
+            .ToListAsync(cancellationToken);
+
+        var descHasMore = descPage.Count > take;
+        if (descHasMore)
+        {
+            descPage.RemoveAt(descPage.Count - 1);
+        }
+
+        var descNextCursor = descHasMore && descPage.Count > 0
+            ? descPage[^1].SessionSeq
+            : (long?)null;
+        var descScanned = descPage.Count > 0 ? descPage[0].SessionSeq : 0L;
+
+        return new MessageSeqWindowResult(descPage, descScanned, descHasMore, descNextCursor);
+    }
+
+    public async Task<long?> ResolveSessionSeqAsync(Guid sessionId, long messageId,
+        CancellationToken cancellationToken = default)
+    {
+        if (messageId <= 0) return null;
+        var db = await GetDbContextAsync();
+        return await db.Message.AsNoTracking()
+            .Where(x => x.SessionId == sessionId && x.Id == messageId)
+            .Select(x => (long?)x.SessionSeq)
+            .FirstOrDefaultAsync(cancellationToken);
+    }
+
     public async Task<long> GetHeadChangeIdAsync(CancellationToken cancellationToken = default)
     {
         var db = await GetDbContextAsync();

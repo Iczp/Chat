@@ -6,6 +6,12 @@ using Volo.Abp.Domain.Repositories;
 
 namespace IczpNet.Chat.MessageSections.Messages;
 
+public sealed record MessageSeqWindowResult(
+    List<Message> Messages,
+    long ScannedThroughSeq,
+    bool HasMore,
+    long? NextCursorSeq);
+
 public interface IMessageChangeRepository : IRepository<MessageChange, long>
 {
     Task<MessageChangeEntry> AppendRollbackAsync(Message message, DateTime time, string description = null, CancellationToken cancellationToken = default);
@@ -29,6 +35,11 @@ public interface IMessageChangeRepository : IRepository<MessageChange, long>
         CancellationToken cancellationToken = default);
     Task<List<Message>> ReadWindowAsync(MessageChangeUnitScope scope,
         long? minId, long? maxId, int take, bool descending, CancellationToken cancellationToken = default);
+    Task<MessageSeqWindowResult> ReadWindowBySeqAsync(MessageChangeUnitScope scope,
+        long? afterSeq, long? beforeSeq, long? throughSeq, int take, bool descending,
+        CancellationToken cancellationToken = default);
+    Task<long?> ResolveSessionSeqAsync(Guid sessionId, long messageId,
+        CancellationToken cancellationToken = default);
     Task<long> GetHeadChangeIdAsync(CancellationToken cancellationToken = default);
     Task<MessageChangeCursor> GetCursorAsync(Guid? tenantId, Guid userId, long chatObjectId, string deviceId,
         CancellationToken cancellationToken = default);

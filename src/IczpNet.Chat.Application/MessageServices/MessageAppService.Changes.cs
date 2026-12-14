@@ -176,21 +176,66 @@ public partial class MessageAppService
         if (more) messages.RemoveAt(messages.Count - 1);
         var items = await MapAuthoritativeMessagesAsync(messages, token);
         var nextCursorId = more ? ToSeq(messages[^1].Id) : null;
+        var nextCursorSeq = more ? ToSeq(messages[^1].SessionSeq) : null;
         object extra = compactSenders
             ? new
             {
                 Authoritative = true,
                 HasMore = more,
                 NextCursorId = nextCursorId,
+                NextCursorSeq = nextCursorSeq,
                 Senders = ExtractCompactSenders(items)
             }
             : new
             {
                 Authoritative = true,
                 HasMore = more,
-                NextCursorId = nextCursorId
+                NextCursorId = nextCursorId,
+                NextCursorSeq = nextCursorSeq
             };
         return new ExtraPagedResultDto<MessageFastDto>(count, items, extra);
+    }
+
+    private async Task<ExtraPagedResultDto<MessageFastDto>> GetAuthoritativeSeqWindowAsync(
+        Guid sessionUnitId,
+        int maxResultCount,
+        long? afterSeq,
+        long? beforeSeq,
+        long? throughSeq,
+        bool descending,
+        bool compactSenders = false)
+    {
+        if (maxResultCount is < 1 or > 200)
+            throw new UserFriendlyException("消息同步请求超过批次限制。");
+        var sessionUnit = await GetAndCheckPolicyAsync(GetListPolicyName, sessionUnitId);
+        var token = ChangeCancellationToken;
+        var scope = new MessageChangeUnitScope(sessionUnit.Id, sessionUnit.SessionId!.Value, sessionUnit.OwnerId, null);
+        var window = await ChangeRepository.ReadWindowBySeqAsync(
+            scope, afterSeq, beforeSeq, throughSeq, maxResultCount, descending, token);
+        var items = await MapAuthoritativeMessagesAsync(window.Messages, token);
+        var nextCursorId = window.HasMore && window.Messages.Count > 0 ? ToSeq(window.Messages[^1].Id) : null;
+        var nextCursorSeq = window.NextCursorSeq.HasValue ? ToSeq(window.NextCursorSeq.Value) : null;
+        var scannedThroughSeq = ToSeq(window.ScannedThroughSeq);
+
+        object extra = compactSenders
+            ? new
+            {
+                Authoritative = true,
+                HasMore = window.HasMore,
+                NextCursorId = nextCursorId,
+                NextCursorSeq = nextCursorSeq,
+                ScannedThroughSeq = scannedThroughSeq,
+                Senders = ExtractCompactSenders(items)
+            }
+            : new
+            {
+                Authoritative = true,
+                HasMore = window.HasMore,
+                NextCursorId = nextCursorId,
+                NextCursorSeq = nextCursorSeq,
+                ScannedThroughSeq = scannedThroughSeq
+            };
+        return new ExtraPagedResultDto<MessageFastDto>(items.Count, items, extra);
     }
 
     private async Task<List<MessageFastDto>> MapAuthoritativeMessagesAsync(List<Message> messages, CancellationToken token)
