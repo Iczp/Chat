@@ -12,6 +12,7 @@ namespace IczpNet.Chat.MessageSections.Messages;
 /// 基于 Redis 8 Lua + SQL 水位表（Chat_IdWatermark）的联合原子发号器
 /// 支持全局严格递增 Message.Id、同会话严格连续 SessionSeq 以及 Redis 清空/重启自动无损恢复
 /// </summary>
+[ExposeServices(typeof(IMessageNumberAllocator), typeof(RedisWatermarkMessageIdAllocator))]
 public class RedisWatermarkMessageIdAllocator(
     IIdWatermarkRepository watermarkRepository)
     : RedisService, IMessageNumberAllocator, ISingletonDependency
