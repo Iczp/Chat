@@ -13,8 +13,8 @@ using Volo.Abp.EntityFrameworkCore;
 namespace IczpNet.Chat.Migrations
 {
     [DbContext(typeof(ChatHttpApiHostMigrationsDbContext))]
-    [Migration("20261129013532_AddCallCenterCancellationWatermark")]
-    partial class AddCallCenterCancellationWatermark
+    [Migration("20261214075140_InitialCreate")]
+    partial class InitialCreate
     {
         /// <inheritdoc />
         protected override void BuildTargetModel(ModelBuilder modelBuilder)
@@ -1380,6 +1380,9 @@ namespace IczpNet.Chat.Migrations
                     b.Property<bool>("HadScreenShare")
                         .HasColumnType("bit");
 
+                    b.Property<Guid?>("HostUnitId")
+                        .HasColumnType("uniqueidentifier");
+
                     b.Property<string>("InitiatorDeviceId")
                         .HasMaxLength(128)
                         .HasColumnType("nvarchar(128)");
@@ -1439,6 +1442,291 @@ namespace IczpNet.Chat.Migrations
                     b.HasKey("Id");
 
                     b.ToTable("Chat_CallRecord", (string)null);
+                });
+
+            modelBuilder.Entity("IczpNet.Chat.Calls.CallRecording", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("AttemptCount")
+                        .HasColumnType("int");
+
+                    b.Property<string>("Bucket")
+                        .IsRequired()
+                        .HasMaxLength(63)
+                        .HasColumnType("nvarchar(63)");
+
+                    b.Property<Guid>("CallId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("ContentType")
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
+                    b.Property<DateTime?>("DeletedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime?>("DispatchedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<long?>("DurationMilliseconds")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("EgressId")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<DateTime?>("EndedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime?>("ExpiresAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("FailureCode")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<long?>("FileSizeBytes")
+                        .HasColumnType("bigint");
+
+                    b.Property<long>("LastEgressUpdateNs")
+                        .HasColumnType("bigint");
+
+                    b.Property<Guid?>("LeaseToken")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime?>("LeaseUntilUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("MaxDurationSeconds")
+                        .HasColumnType("int");
+
+                    b.Property<int>("Mode")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime?>("NextAttemptAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("NoticeVersion")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<string>("ObjectKey")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("nvarchar(256)");
+
+                    b.Property<Guid?>("PublishingSuspendedParticipantId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("RecordingSeq")
+                        .HasColumnType("int");
+
+                    b.Property<int>("RetentionDays")
+                        .HasColumnType("int");
+
+                    b.Property<int>("RoomCloseGraceSeconds")
+                        .HasColumnType("int");
+
+                    b.Property<int>("RoomEpoch")
+                        .HasColumnType("int");
+
+                    b.Property<string>("RoomName")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
+                    b.Property<string>("RoomSid")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<byte[]>("RowVersion")
+                        .IsConcurrencyToken()
+                        .ValueGeneratedOnAddOrUpdate()
+                        .HasColumnType("rowversion");
+
+                    b.Property<DateTime?>("StartDeadlineAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime?>("StartedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("Status")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime?>("StopRequestedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("Trigger")
+                        .HasColumnType("int");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("EgressId")
+                        .IsUnique()
+                        .HasFilter("[EgressId] IS NOT NULL");
+
+                    b.HasIndex("Bucket", "ObjectKey")
+                        .IsUnique();
+
+                    b.HasIndex("NextAttemptAtUtc", "Id")
+                        .HasFilter("[NextAttemptAtUtc] IS NOT NULL");
+
+                    b.HasIndex("CallId", "RoomEpoch", "RecordingSeq")
+                        .IsUnique();
+
+                    b.HasIndex("Status", "ExpiresAtUtc", "Id");
+
+                    b.ToTable("Chat_CallRecording", (string)null);
+                });
+
+            modelBuilder.Entity("IczpNet.Chat.Calls.CallRecordingConsent", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("CallId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("CallParticipantId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime>("DecidedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("Decision")
+                        .HasColumnType("int");
+
+                    b.Property<string>("NoticeVersion")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<int>("RecordingSeq")
+                        .HasColumnType("int");
+
+                    b.Property<string>("RequestId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
+                    b.Property<int>("RoomEpoch")
+                        .HasColumnType("int");
+
+                    b.Property<Guid>("SessionUnitId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CallParticipantId");
+
+                    b.HasIndex("CallId", "RoomEpoch", "CallParticipantId", "DecidedAtUtc");
+
+                    b.HasIndex("CallId", "RoomEpoch", "CallParticipantId", "RequestId")
+                        .IsUnique();
+
+                    b.ToTable("Chat_CallRecordingConsent", (string)null);
+                });
+
+            modelBuilder.Entity("IczpNet.Chat.Calls.CallRecordingPlaybackGrant", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("CallRecordingId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime>("ExpiresAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime>("IssuedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<Guid>("SessionUnitId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CallRecordingId", "IssuedAtUtc");
+
+                    b.ToTable("Chat_CallRecordingPlaybackGrant", (string)null);
+                });
+
+            modelBuilder.Entity("IczpNet.Chat.Calls.CallRecordingShare", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("CallRecordingId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("DeliveryAttempts")
+                        .HasColumnType("int");
+
+                    b.Property<string>("DeliveryError")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<long?>("MessageId")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTime?>("NextAttemptAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<Guid>("RecipientSessionUnitId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("RecipientUserId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("RequestId")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<DateTime?>("RevokedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<Guid?>("RevokedByUserId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<byte[]>("RowVersion")
+                        .IsConcurrencyToken()
+                        .ValueGeneratedOnAddOrUpdate()
+                        .HasColumnType("rowversion");
+
+                    b.Property<Guid>("SenderSessionUnitId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("SenderUserId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("NextAttemptAtUtc", "Id")
+                        .HasFilter("[NextAttemptAtUtc] IS NOT NULL");
+
+                    b.HasIndex("SenderUserId", "RequestId")
+                        .IsUnique();
+
+                    b.HasIndex("CallRecordingId", "CreatedAtUtc", "Id");
+
+                    b.HasIndex("RecipientSessionUnitId", "RevokedAtUtc", "Id");
+
+                    b.ToTable("Chat_CallRecordingShare", (string)null);
                 });
 
             modelBuilder.Entity("IczpNet.Chat.Calls.CallRoomLifecycle", b =>
@@ -1501,6 +1789,13 @@ namespace IczpNet.Chat.Migrations
                     b.Property<DateTime>("ProcessedAt")
                         .HasColumnType("datetime2");
 
+                    b.Property<DateTime?>("RecordingNextAttemptAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("RecordingPayload")
+                        .HasMaxLength(2048)
+                        .HasColumnType("nvarchar(2048)");
+
                     b.Property<string>("RoomName")
                         .HasMaxLength(128)
                         .HasColumnType("nvarchar(128)");
@@ -1510,6 +1805,9 @@ namespace IczpNet.Chat.Migrations
                         .HasColumnType("nvarchar(64)");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("RecordingNextAttemptAtUtc", "Id")
+                        .HasFilter("[RecordingNextAttemptAtUtc] IS NOT NULL");
 
                     b.ToTable("Chat_CallWebhookEvent", (string)null);
                 });
@@ -2386,6 +2684,64 @@ namespace IczpNet.Chat.Migrations
                         {
                             t.HasComment("开发者");
                         });
+                });
+
+            modelBuilder.Entity("IczpNet.Chat.Developers.WebhookDeliveryLog", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("AttemptCount")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime?>("CompletedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime>("CreationTime")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("DeliveryKey")
+                        .IsRequired()
+                        .HasMaxLength(96)
+                        .HasColumnType("nvarchar(96)");
+
+                    b.Property<string>("LastErrorCode")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<int?>("LastHttpStatus")
+                        .HasColumnType("int");
+
+                    b.Property<Guid?>("LeaseToken")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime?>("LeaseUntil")
+                        .HasColumnType("datetime2");
+
+                    b.Property<long>("MessageId")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTime>("NextAttemptAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("Status")
+                        .HasColumnType("int");
+
+                    b.Property<long>("TargetId")
+                        .HasColumnType("bigint");
+
+                    b.Property<Guid?>("TenantId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("DeliveryKey")
+                        .IsUnique();
+
+                    b.HasIndex("Status", "NextAttemptAt", "Id");
+
+                    b.ToTable("Chat_WebhookDeliveryLog", (string)null);
                 });
 
             modelBuilder.Entity("IczpNet.Chat.EntryNames.EntryName", b =>
@@ -3721,10 +4077,7 @@ namespace IczpNet.Chat.Migrations
             modelBuilder.Entity("IczpNet.Chat.MessageSections.Messages.Message", b =>
                 {
                     b.Property<long>("Id")
-                        .ValueGeneratedOnAdd()
                         .HasColumnType("bigint");
-
-                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<long>("Id"));
 
                     b.Property<int>("Channel")
                         .HasColumnType("int")
@@ -4122,6 +4475,32 @@ namespace IczpNet.Chat.Migrations
                         .IsUnique();
 
                     b.ToTable("Chat_MessageChangeCursor", (string)null);
+                });
+
+            modelBuilder.Entity("IczpNet.Chat.MessageSections.Messages.SnowflakeNodeLease", b =>
+                {
+                    b.Property<int>("WorkerId")
+                        .HasColumnType("int");
+
+                    b.Property<bool>("IsReleased")
+                        .HasColumnType("bit");
+
+                    b.Property<long>("LastHeartbeatUtcMs")
+                        .HasColumnType("bigint");
+
+                    b.Property<long>("LeaseEpoch")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("OwnerInstance")
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
+                    b.Property<long>("ReservedUntilUtcMs")
+                        .HasColumnType("bigint");
+
+                    b.HasKey("WorkerId");
+
+                    b.ToTable("Chat_SnowflakeNodeLease", (string)null);
                 });
 
             modelBuilder.Entity("IczpNet.Chat.MessageSections.ScheduledArticleMessage", b =>
@@ -8051,6 +8430,12 @@ namespace IczpNet.Chat.Migrations
                         .HasColumnType("nvarchar(500)")
                         .HasComment("聊天背景，默认为 null");
 
+                    b.Property<long>("BadgeAppliedSeq")
+                        .HasColumnType("bigint");
+
+                    b.Property<long?>("ClearBadgeSessionSeq")
+                        .HasColumnType("bigint");
+
                     b.Property<DateTime?>("ClearTime")
                         .HasColumnType("datetime2")
                         .HasComment("清除历史消息最后时间,为null时则不限");
@@ -8061,6 +8446,10 @@ namespace IczpNet.Chat.Migrations
                         .HasMaxLength(40)
                         .HasColumnType("nvarchar(40)")
                         .HasColumnName("ConcurrencyStamp");
+
+                    b.Property<long>("CounterVersion")
+                        .IsConcurrencyToken()
+                        .HasColumnType("bigint");
 
                     b.Property<DateTime>("CreationTime")
                         .HasColumnType("datetime2")
@@ -9739,6 +10128,42 @@ namespace IczpNet.Chat.Migrations
                     b.Navigation("Blob");
 
                     b.Navigation("Message");
+                });
+
+            modelBuilder.Entity("IczpNet.Chat.Calls.CallRecording", b =>
+                {
+                    b.HasOne("IczpNet.Chat.Calls.CallRecord", null)
+                        .WithMany()
+                        .HasForeignKey("CallId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("IczpNet.Chat.Calls.CallRecordingConsent", b =>
+                {
+                    b.HasOne("IczpNet.Chat.Calls.CallParticipant", null)
+                        .WithMany()
+                        .HasForeignKey("CallParticipantId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("IczpNet.Chat.Calls.CallRecordingPlaybackGrant", b =>
+                {
+                    b.HasOne("IczpNet.Chat.Calls.CallRecording", null)
+                        .WithMany()
+                        .HasForeignKey("CallRecordingId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("IczpNet.Chat.Calls.CallRecordingShare", b =>
+                {
+                    b.HasOne("IczpNet.Chat.Calls.CallRecording", null)
+                        .WithMany()
+                        .HasForeignKey("CallRecordingId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("IczpNet.Chat.ChatObjectCategories.ChatObjectCategory", b =>

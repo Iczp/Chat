@@ -4074,10 +4074,7 @@ namespace IczpNet.Chat.Migrations
             modelBuilder.Entity("IczpNet.Chat.MessageSections.Messages.Message", b =>
                 {
                     b.Property<long>("Id")
-                        .ValueGeneratedOnAdd()
                         .HasColumnType("bigint");
-
-                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<long>("Id"));
 
                     b.Property<int>("Channel")
                         .HasColumnType("int")
@@ -4475,6 +4472,32 @@ namespace IczpNet.Chat.Migrations
                         .IsUnique();
 
                     b.ToTable("Chat_MessageChangeCursor", (string)null);
+                });
+
+            modelBuilder.Entity("IczpNet.Chat.MessageSections.Messages.SnowflakeNodeLease", b =>
+                {
+                    b.Property<int>("WorkerId")
+                        .HasColumnType("int");
+
+                    b.Property<bool>("IsReleased")
+                        .HasColumnType("bit");
+
+                    b.Property<long>("LastHeartbeatUtcMs")
+                        .HasColumnType("bigint");
+
+                    b.Property<long>("LeaseEpoch")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("OwnerInstance")
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
+                    b.Property<long>("ReservedUntilUtcMs")
+                        .HasColumnType("bigint");
+
+                    b.HasKey("WorkerId");
+
+                    b.ToTable("Chat_SnowflakeNodeLease", (string)null);
                 });
 
             modelBuilder.Entity("IczpNet.Chat.MessageSections.ScheduledArticleMessage", b =>

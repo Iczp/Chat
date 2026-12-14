@@ -10,6 +10,7 @@ public class ChatHttpApiHostMigrationsDbContextFactory : IDesignTimeDbContextFac
     public ChatHttpApiHostMigrationsDbContext CreateDbContext(string[] args)
     {
         var configuration = BuildConfiguration();
+        ChatDbProperties.UseSnowflakeMessageId = true;
 
         var builder = new DbContextOptionsBuilder<ChatHttpApiHostMigrationsDbContext>()
             .UseSqlServer(configuration.GetConnectionString("Chat"));
