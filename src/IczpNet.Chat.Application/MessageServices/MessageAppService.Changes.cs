@@ -209,7 +209,122 @@ public partial class MessageAppService
             throw new UserFriendlyException("消息同步请求超过批次限制。");
         var sessionUnit = await GetAndCheckPolicyAsync(GetListPolicyName, sessionUnitId);
         var token = ChangeCancellationToken;
-        var scope = new MessageChangeUnitScope(sessionUnit.Id, sessionUnit.SessionId!.Value, sessionUnit.OwnerId, null);
+        var sessionId = sessionUnit.SessionId!.Value;
+        var scope = new MessageChangeUnitScope(sessionUnit.Id, sessionId, sessionUnit.OwnerId, null);
+
+        var options = LazyServiceProvider.LazyGetRequiredService<IOptions<MessageOptions>>().Value;
+        if (!descending && options.EnableAsyncHotWindow)
+        {
+            var hotStore = LazyServiceProvider.LazyGetService<IHotMessageWindowStore>();
+            if (hotStore != null)
+            {
+                var wm = await hotStore.GetWatermarkAsync(sessionId, token);
+                if (wm.Exists && wm.MaxSeq > wm.FlushedSeq)
+                {
+                    var effectiveThrough = throughSeq.HasValue ? Math.Min(throughSeq.Value, wm.MaxSeq) : wm.MaxSeq;
+                    var startSeq = (afterSeq ?? 0) + 1;
+                    if (effectiveThrough >= startSeq && effectiveThrough > wm.FlushedSeq)
+                    {
+                        var coldItems = new List<MessageFastDto>();
+                        var coldScanned = startSeq - 1;
+                        if (startSeq <= wm.FlushedSeq)
+                        {
+                            var coldWindow = await ChangeRepository.ReadWindowBySeqAsync(
+                                scope, afterSeq, null, Math.Min(wm.FlushedSeq, effectiveThrough), maxResultCount, false, token);
+                            coldItems = await MapAuthoritativeMessagesAsync(coldWindow.Messages, token, compactSenders);
+                            coldScanned = coldWindow.ScannedThroughSeq;
+                        }
+
+                        var merged = new List<MessageFastDto>(coldItems);
+                        var scannedThrough = coldScanned;
+                        if (merged.Count < maxResultCount && effectiveThrough > Math.Max(coldScanned, wm.FlushedSeq))
+                        {
+                            var hotFrom = Math.Max(startSeq, Math.Max(coldScanned + 1, wm.FlushedSeq + 1));
+                            var hotTo = Math.Min(effectiveThrough, hotFrom + (maxResultCount - merged.Count) * 2L - 1);
+                            var hotMap = await hotStore.GetHotRangeAsync(sessionId, hotFrom, hotTo, token);
+
+                            var visibleHot = new List<MessageCacheItem>();
+                            var messageCacheManager = LazyServiceProvider.LazyGetRequiredService<IMessageCacheManager>();
+                            var deletedIds = await messageCacheManager.GetDeletedIdsAsync(
+                                sessionUnit.Id,
+                                hotMap.Values.Select(x => x.Id).ToList(),
+                                async ids => await ChangeRepository.ReadSoftDeletedIdsAsync(scope, ids, token),
+                                token);
+
+                            var missingSeqFound = false;
+                            for (var s = hotFrom; s <= hotTo; s++)
+                            {
+                                if (!hotMap.TryGetValue(s, out var hotItem))
+                                {
+                                    missingSeqFound = true;
+                                    break;
+                                }
+                                scannedThrough = s;
+                                if (sessionUnit.Setting?.StartMessageId.HasValue == true && hotItem.Id <= sessionUnit.Setting.StartMessageId.Value)
+                                    continue;
+                                if (sessionUnit.Setting?.EndMessageId.HasValue == true && hotItem.Id > sessionUnit.Setting.EndMessageId.Value)
+                                    continue;
+                                if (sessionUnit.Setting?.HistoryFristTime.HasValue == true && hotItem.CreationTime < sessionUnit.Setting.HistoryFristTime.Value)
+                                    continue;
+                                if (sessionUnit.Setting?.HistoryLastTime.HasValue == true && hotItem.CreationTime >= sessionUnit.Setting.HistoryLastTime.Value)
+                                    continue;
+                                if (sessionUnit.Setting?.ClearTime.HasValue == true && hotItem.CreationTime <= sessionUnit.Setting.ClearTime.Value)
+                                    continue;
+                                if (hotItem.IsPrivate && hotItem.SenderSessionUnitId != sessionUnit.Id && hotItem.ReceiverSessionUnitId != sessionUnit.Id)
+                                    continue;
+                                if (deletedIds.Contains(hotItem.Id))
+                                    continue;
+                                visibleHot.Add(hotItem);
+                                if (merged.Count + visibleHot.Count >= maxResultCount)
+                                    break;
+                            }
+
+                            if (!missingSeqFound && visibleHot.Count > 0)
+                            {
+                                var hotDtos = (compactSenders ? CompactSenderSources(visibleHot) : visibleHot)
+                                    .Select(item =>
+                                    {
+                                        var dto = MapToMessage(item);
+                                        if (item.IsRollbacked || item.RollbackTime.HasValue)
+                                        {
+                                            dto.Content = null;
+                                            dto.QuoteMessage = null;
+                                        }
+                                        return dto;
+                                    });
+                                merged.AddRange(hotDtos);
+                            }
+
+                            if (!missingSeqFound)
+                            {
+                                var hasMore = scannedThrough < effectiveThrough;
+                                var lastDto = merged.Count > 0 ? merged[^1] : null;
+                                object hotExtra = compactSenders
+                                    ? new
+                                    {
+                                        Authoritative = true,
+                                        HasMore = hasMore,
+                                        NextCursorId = hasMore && lastDto != null ? ToSeq(lastDto.Id) : null,
+                                        NextCursorSeq = hasMore ? ToSeq(scannedThrough) : null,
+                                        ScannedThroughSeq = ToSeq(scannedThrough),
+                                        Senders = ExtractCompactSenders(merged)
+                                    }
+                                    : new
+                                    {
+                                        Authoritative = true,
+                                        HasMore = hasMore,
+                                        NextCursorId = hasMore && lastDto != null ? ToSeq(lastDto.Id) : null,
+                                        NextCursorSeq = hasMore ? ToSeq(scannedThrough) : null,
+                                        ScannedThroughSeq = ToSeq(scannedThrough)
+                                    };
+                                return new ExtraPagedResultDto<MessageFastDto>(merged.Count, merged, hotExtra);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         var window = await ChangeRepository.ReadWindowBySeqAsync(
             scope, afterSeq, beforeSeq, throughSeq, maxResultCount, descending, token);
         var items = await MapAuthoritativeMessagesAsync(window.Messages, token, compactSenders);

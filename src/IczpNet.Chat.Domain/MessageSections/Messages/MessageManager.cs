@@ -95,6 +95,7 @@ public partial class MessageManager(
     protected IRepository<MessageReminder> MessageReminderRepository { get; } = messageReminderRepository;
     protected ISessionGenerator SessionGenerator { get; } = sessionGenerator;
     protected IMessageIdGenerator MessageIdGenerator => LazyServiceProvider.LazyGetRequiredService<IMessageIdGenerator>();
+    protected IMessageNumberAllocator MessageNumberAllocator => LazyServiceProvider.LazyGetRequiredService<IMessageNumberAllocator>();
     protected virtual DistributedCacheEntryOptions CacheOptions => Config.CacheOptions;
 
     /// <summary>
@@ -528,7 +529,8 @@ public partial class MessageManager(
             //SessionKey = "",
 
         };
-        if (Config?.UseSnowflakeMessageId == true)
+        if (Config?.UseSnowflakeMessageId == true &&
+            !string.Equals(Config?.MessageIdMode, "RedisWatermark", StringComparison.OrdinalIgnoreCase))
         {
             var messageId = MessageIdGenerator.NextId();
             message.SetId(messageId);

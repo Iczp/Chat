@@ -47,10 +47,11 @@ redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
 redis.call('HINCRBY', KEYS[2], ARGV[1], ARGV[3])
 
 local expired = redis.call(
-    'ZRANGEBYSCORE',
+    'ZRANGE',
     KEYS[1],
     '-inf',
-    ARGV[4]
+    ARGV[4],
+    'BYSCORE'
 )
 
 if #expired > 0 then

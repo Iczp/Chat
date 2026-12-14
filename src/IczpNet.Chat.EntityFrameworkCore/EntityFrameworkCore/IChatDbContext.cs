@@ -222,4 +222,5 @@ public interface IChatDbContext : IEfCoreDbContext
     DbSet<IczpNet.Chat.SessionSections.Announcements.SessionAnnouncement> SessionAnnouncement { get; }
     DbSet<IczpNet.Chat.SessionSections.Announcements.SessionAnnouncementReceipt> SessionAnnouncementReceipt { get; }
     DbSet<IczpNet.Chat.MessageSections.Messages.SnowflakeNodeLease> SnowflakeNodeLease { get; }
+    DbSet<IczpNet.Chat.MessageSections.Messages.IdWatermark> IdWatermark { get; }
 }

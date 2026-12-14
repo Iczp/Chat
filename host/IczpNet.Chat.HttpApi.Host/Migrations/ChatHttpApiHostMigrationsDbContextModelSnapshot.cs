@@ -4071,6 +4071,26 @@ namespace IczpNet.Chat.Migrations
                     b.ToTable("Chat_MessageReminder", (string)null);
                 });
 
+            modelBuilder.Entity("IczpNet.Chat.MessageSections.Messages.IdWatermark", b =>
+                {
+                    b.Property<string>("Key")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<DateTime>("LastModificationTime")
+                        .HasColumnType("datetime2");
+
+                    b.Property<long>("NextAvailableId")
+                        .HasColumnType("bigint");
+
+                    b.Property<int>("StepSize")
+                        .HasColumnType("int");
+
+                    b.HasKey("Key");
+
+                    b.ToTable("Chat_IdWatermark", (string)null);
+                });
+
             modelBuilder.Entity("IczpNet.Chat.MessageSections.Messages.Message", b =>
                 {
                     b.Property<long>("Id")

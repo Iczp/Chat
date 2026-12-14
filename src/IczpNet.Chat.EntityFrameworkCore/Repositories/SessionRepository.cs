@@ -43,7 +43,7 @@ public class SessionRepository(IDbContextProvider<ChatDbContext> dbContextProvid
 
         if (affected == 1)
         {
-            foreach (var entry in context.ChangeTracker.Entries<Session>().Where(x => x.Entity.Id == sessionId))
+            foreach (var entry in context.ChangeTracker.Entries<Session>().Where(x => x.Entity.Id == sessionId).ToList())
             {
                 var prop = entry.Property(x => x.LastMessageId);
                 prop.CurrentValue = lastMessageId;

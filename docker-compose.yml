@@ -17,9 +17,19 @@ services:
       retries: 20
 
   redis:
-    image: redis:3.2
+    image: redis:8-alpine
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}"]
+    command:
+      [
+        "redis-server",
+        "--appendonly", "yes",
+        "--appendfsync", "everysec",
+        "--lazyfree-lazy-eviction", "yes",
+        "--lazyfree-lazy-expire", "yes",
+        "--lazyfree-lazy-server-del", "yes",
+        "--io-threads", "2",
+        "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}"
+      ]
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
     ports:

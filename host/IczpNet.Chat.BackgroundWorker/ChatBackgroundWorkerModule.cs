@@ -195,6 +195,7 @@ public class ChatBackgroundWorkerModule : AbpModule
             minio.CreateBucketIfNotExists = true;
         })));
         if (!consumerOnly) context.Services.AddHostedService<AiRunDispatcher>();
+        context.Services.AddHostedService<IczpNet.Chat.MessageSections.Messages.HotMessageDbFlusherWorker>();
     }
 
     private static (int Width, int Height) ParseSize(string value, (int Width, int Height) fallback)

@@ -320,17 +320,14 @@ if seq == 0 then
         return 0
     end
 end
-redis.call('HSET', KEYS[1], 'LastMessageSeq', ARGV[9])
-
+-- Redis 8 multi-field HSET updates sequence, message id and ticks in one command.
 local sorting = tonumber(redis.call('HGET', KEYS[1], ARGV[6]))
 if not sorting then
     sorting = tonumber(ARGV[7])
 end
 local score = sorting * tonumber(ARGV[8]) + tonumber(ARGV[5])
 
--- Redis 3.2 only accepts one field/value pair per HSET command.
-redis.call('HSET', KEYS[1], ARGV[2], ARGV[4])
-redis.call('HSET', KEYS[1], ARGV[3], ARGV[5])
+redis.call('HSET', KEYS[1], 'LastMessageSeq', ARGV[9], ARGV[2], ARGV[4], ARGV[3], ARGV[5])
 redis.call('ZADD', KEYS[2], score, ARGV[1])
 redis.call('ZADD', KEYS[3], ARGV[4], ARGV[1])
 
@@ -373,9 +370,10 @@ local ticks = (ARGV[6] and tonumber(ARGV[6]) > 0) and tonumber(ARGV[6]) or (tonu
 local score = tonumber(ARGV[3]) * multiplier + ticks
 
 if redis.call('EXISTS', KEYS[1]) == 1 then
-    redis.call('HSET', KEYS[1], ARGV[2], ARGV[3])
     if ARGV[6] and tonumber(ARGV[6]) > 0 and ARGV[7] then
-        redis.call('HSET', KEYS[1], ARGV[7], ARGV[6])
+        redis.call('HSET', KEYS[1], ARGV[2], ARGV[3], ARGV[7], ARGV[6])
+    else
+        redis.call('HSET', KEYS[1], ARGV[2], ARGV[3])
     end
 end
 
@@ -2579,7 +2577,7 @@ if seq == 0 then
         return 0
     end
 end
-redis.call('HMSET', KEYS[1], 'LastSendSessionSeq', ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5])
+redis.call('HSET', KEYS[1], 'LastSendSessionSeq', ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5])
 return 1";
 
     public async Task UpdateLastMessageAsync(SessionUnitCacheItem sender, Message message)

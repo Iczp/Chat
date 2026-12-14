@@ -806,7 +806,7 @@ if existing then
     if #remaining == 0 then redis.call('HDEL', KEYS[1], ARGV[1])
     else redis.call('HSET', KEYS[1], ARGV[1], '[' .. table.concat(remaining, ',') .. ']') end
 end
-redis.call('DEL', KEYS[2])
+redis.call('UNLINK', KEYS[2])
 return 1";
 
     public async Task AddSessionInTransactionAsync(List<(Guid SessionId, long OwnerId)> ownerSessions, Volo.Abp.Uow.IUnitOfWork uow)

@@ -141,7 +141,7 @@ redis.call('ZREM', KEYS[3], ARGV[2])
 redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', tonumber(ARGV[3]))
 if redis.call('ZCARD', KEYS[2]) == 0 then
     redis.call('ZREM', KEYS[1], ARGV[1])
-    redis.call('DEL', KEYS[2])
+    redis.call('UNLINK', KEYS[2])
 end
 return 1
 ";

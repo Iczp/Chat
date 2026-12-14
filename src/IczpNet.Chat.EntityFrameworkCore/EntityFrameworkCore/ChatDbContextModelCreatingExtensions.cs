@@ -830,6 +830,13 @@ public static class ChatDbContextModelCreatingExtensions
             b.Property(x => x.OwnerInstance).HasMaxLength(128);
         });
 
+        builder.Entity<IdWatermark>(b =>
+        {
+            b.ToTable($"{ChatDbProperties.DbTablePrefix}_{nameof(IdWatermark)}", ChatDbProperties.DbSchema);
+            b.HasKey(x => x.Key);
+            b.Property(x => x.Key).HasMaxLength(64).ValueGeneratedNever();
+        });
+
     }
 
     public static void ForEachEntitys(this ModelBuilder builder)

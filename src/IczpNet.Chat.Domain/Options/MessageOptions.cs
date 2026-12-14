@@ -14,6 +14,9 @@ public class MessageOptions
     public bool ChangeSyncV2Enabled { get; set; }
     // Enable only after Chat_Message.Id IDENTITY is removed and EF mapping uses ValueGeneratedNever.
     public bool UseSnowflakeMessageId { get; set; }
+    public string MessageIdMode { get; set; } = "Snowflake";
+    public bool EnableAsyncHotWindow { get; set; }
+    public int StreamPartitionCount { get; set; } = 16;
     public bool DisableSendPreLock { get; set; }
     public string ChangeSyncV2Generation { get; set; } = "1";
     public int ReadCacheBatchSize { get; set; } = 128;

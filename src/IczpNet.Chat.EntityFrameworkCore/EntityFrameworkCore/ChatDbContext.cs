@@ -244,6 +244,7 @@ public class ChatDbContext(DbContextOptions<ChatDbContext> options) : AbpDbConte
     public DbSet<IczpNet.Chat.SessionSections.Announcements.SessionAnnouncementReceipt> SessionAnnouncementReceipt { get; set; }
     public DbSet<IczpNet.Chat.SessionSections.Announcements.SessionAnnouncementRevision> SessionAnnouncementRevision { get; set; }
     public DbSet<IczpNet.Chat.MessageSections.Messages.SnowflakeNodeLease> SnowflakeNodeLease { get; set; }
+    public DbSet<IczpNet.Chat.MessageSections.Messages.IdWatermark> IdWatermark { get; set; }
 
     protected override void OnModelCreating(ModelBuilder builder)
     {

@@ -117,12 +117,17 @@ return result", [DeletedVersionKey(sessionUnitId), DeletedKey(sessionUnitId)], i
 if (redis.call('GET', KEYS[1]) or '') ~= ARGV[1] then return 0 end
 -- Bound the per-member negative cache; eviction only causes bounded database fallback.
 local ttl = redis.call('PTTL', KEYS[2])
-if redis.call('HLEN', KEYS[2]) + (#ARGV-2)/2 > 4096 then
-    redis.call('DEL', KEYS[2])
+if redis.call('HLEN', KEYS[2]) + (#ARGV-2)/2 > 8192 then
+    redis.call('UNLINK', KEYS[2])
     ttl = -2
 end
-for i=3,#ARGV,2 do redis.call('HSET', KEYS[2], ARGV[i], ARGV[i+1]) end
--- Preserve the original expiration, so a missed invalidation cannot live forever under continuous writes.
+local fields = {}
+for i = 3, #ARGV, 2 do
+    fields[#fields + 1] = ARGV[i]
+end
+redis.call('HSET', KEYS[2], unpack(ARGV, 3))
+-- Redis 7.4+/8.0 field-level TTL prevents stale negative entries without wiping the whole hash.
+redis.call('HPEXPIRE', KEYS[2], ARGV[2], 'FIELDS', #fields, unpack(fields))
 redis.call('PEXPIRE', KEYS[2], ttl >= 0 and math.max(1,ttl) or ARGV[2])
 return 1", [DeletedVersionKey(sessionUnitId), DeletedKey(sessionUnitId)], arguments.ToArray());
         return deleted;
@@ -155,7 +160,7 @@ return 1", [DeletedVersionKey(sessionUnitId), DeletedKey(sessionUnitId)], argume
         const string finishScript = @"
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
 redis.call('SET', KEYS[2], ARGV[2])
-redis.call('DEL', KEYS[3], KEYS[4], KEYS[1])
+redis.call('UNLINK', KEYS[3], KEYS[4], KEYS[1])
 return 1";
         async Task FinishAsync()
         {
@@ -178,7 +183,7 @@ return 1";
 redis.call('GET', KEYS[2]); redis.call('GET', KEYS[3]); redis.call('GET', KEYS[4])
 redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[3])
 redis.call('SET', KEYS[2], ARGV[2])
-redis.call('DEL', KEYS[3], KEYS[4])
+redis.call('UNLINK', KEYS[3], KEYS[4])
 return 1", keys, [token, Guid.NewGuid().ToString("N"), 86400]);
     }
 
@@ -238,7 +243,7 @@ if history then
     local window = cjson.decode(history)
     -- Normal new messages preserve older windows; late commits inside a window invalidate it.
     if less(window.MinMessageId, entry.Id) and less(entry.Id, window.MaxMessageId) then
-        redis.call('DEL', KEYS[3])
+        redis.call('UNLINK', KEYS[3])
     end
 end
 return 1", [VersionKey(message.SessionId.Value), RecentKey(message.SessionId.Value), HistoryKey(message.SessionId.Value)],
@@ -247,7 +252,7 @@ return 1", [VersionKey(message.SessionId.Value), RecentKey(message.SessionId.Val
 
     private Task InvalidateWindowsAsync(Guid sessionId) => Database.ScriptEvaluateAsync(@"
 redis.call('SET', KEYS[1], ARGV[1])
-redis.call('DEL', KEYS[2], KEYS[3])
+redis.call('UNLINK', KEYS[2], KEYS[3])
 return 1", [VersionKey(sessionId), RecentKey(sessionId), HistoryKey(sessionId)], [Guid.NewGuid().ToString("N")]);
 
     private async Task MessageChangedAsync(Message message)
@@ -270,7 +275,7 @@ return 1", [VersionKey(sessionId), RecentKey(sessionId), HistoryKey(sessionId)],
     {
         await Database.ScriptEvaluateAsync(@"
 redis.call('SET', KEYS[1], ARGV[1])
-redis.call('DEL', KEYS[2])
+redis.call('UNLINK', KEYS[2])
 return 1", [DeletedVersionKey(sessionUnitId), DeletedKey(sessionUnitId)], [Guid.NewGuid().ToString("N")]);
         await LazyServiceProvider.LazyGetRequiredService<IDeletedRecorderManager>().RemoveCacheAsync(sessionUnitId);
     }
@@ -280,7 +285,7 @@ return 1", [DeletedVersionKey(sessionUnitId), DeletedKey(sessionUnitId)], [Guid.
 
     private Task InvalidateSettingsAsync(Guid sessionUnitId) => Database.ScriptEvaluateAsync(@"
 redis.call('SET', KEYS[1], ARGV[1])
-redis.call('DEL', KEYS[2])
+redis.call('UNLINK', KEYS[2])
 return 1", [SettingsVersionKey(sessionUnitId), SettingsKey(sessionUnitId)], [Guid.NewGuid().ToString("N")]);
 
     private async Task SettingsChangedAsync(SessionUnitSetting settings)
