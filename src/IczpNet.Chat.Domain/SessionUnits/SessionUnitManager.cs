@@ -632,10 +632,12 @@ public class SessionUnitManager(
         }
 
         var lastMessageId = isNullOrZero ? entity.LastMessageId.Value : messageId.Value;
+        var existsInSql = isNullOrZero;
 
         if (!isNullOrZero)
         {
             var message = await MessageReadOnlyRepository.FindAsync(lastMessageId);
+            existsInSql = message != null;
             Guid? messageSessionId = message?.SessionId;
             if (!messageSessionId.HasValue)
             {
@@ -678,7 +680,20 @@ public class SessionUnitManager(
         {
             counter = await GetCounterAsync(entity.Id, lastMessageId);
         }
-        entity.UpdateCounter(counter);
+        var sqlCounter = existsInSql
+            ? counter
+            : new SessionUnitCounterInfo
+            {
+                Id = counter.Id,
+                OwnerId = counter.OwnerId,
+                ReadMessageId = entity.Setting.ReadMessageId,
+                PublicBadge = counter.PublicBadge,
+                PrivateBadge = counter.PrivateBadge,
+                RemindAllCount = counter.RemindAllCount,
+                RemindMeCount = counter.RemindMeCount,
+                FollowingCount = counter.FollowingCount,
+            };
+        entity.UpdateCounter(sqlCounter);
         counter.CounterVersion = entity.Setting.CounterVersion;
 
         var cachedEntity = ObjectMapper.Map<SessionUnit, SessionUnitCacheItem>(entity);
