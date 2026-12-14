@@ -26,6 +26,35 @@ public class SessionRepository(IDbContextProvider<ChatDbContext> dbContextProvid
             );
     }
 
+    public virtual async Task<int> UpdateLastMessageIdAsync(
+        Guid sessionId,
+        long lastMessageId,
+        long expectedLastMessageSeq,
+        CancellationToken cancellationToken = default)
+    {
+        var context = await GetDbContextAsync();
+        var now = Clock.Now;
+        var affected = await context.Session
+            .Where(x => x.Id == sessionId && x.LastMessageSeq == expectedLastMessageSeq)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(b => b.LastModificationTime, now)
+                .SetProperty(b => b.LastMessageId, lastMessageId),
+                cancellationToken);
+
+        if (affected == 1)
+        {
+            foreach (var entry in context.ChangeTracker.Entries<Session>().Where(x => x.Entity.Id == sessionId))
+            {
+                var prop = entry.Property(x => x.LastMessageId);
+                prop.CurrentValue = lastMessageId;
+                prop.OriginalValue = lastMessageId;
+                prop.IsModified = false;
+            }
+        }
+
+        return affected;
+    }
+
     public Task<long> UpdateLastMessageSeqAsync(Guid sessionId, CancellationToken cancellationToken = default)
         => AllocateMessageRangeAsync(sessionId, 1, cancellationToken);
 

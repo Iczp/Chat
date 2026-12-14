@@ -110,12 +110,20 @@ public partial class MessageManager
             return Task.CompletedTask;
         });
         token.ThrowIfCancellationRequested();
-        if (items.Count > 1 && items[0].Message.Id > 0)
+        if (ownedUnit != null)
+        {
+            ownedUnit.Items[PublishDistributedEventForMessageCreatedLocalEventHandler.DeferOutboxFlushItemKey] = true;
+        }
+        var allPreassignedIds = items.All(x => x.Message.Id > 0);
+        if (items.Count > 1 && allPreassignedIds)
         {
             items.Sort((a, b) => a.Message.Id.CompareTo(b.Message.Id));
             first = items[0];
             last = items[^1].Message;
         }
+        // Note: Chat_Session.LastMessageId has an active FK to Chat_Message.Id, so LastMessageId
+        // must be written after InsertAsync/InsertManyAsync using the already-known upper SessionSeq
+        // (eliminating the Chat_Message subquery while respecting FK integrity).
         var upper = items.Count == 1
             ? await SessionRepository.UpdateLastMessageSeqAsync(sessionId, token)
             : await SessionRepository.AllocateMessageRangeAsync(sessionId, items.Count, token);
@@ -140,17 +148,22 @@ public partial class MessageManager
             await BindAttachmentsAfterInsertAsync(item.Message, item.Content);
         var bound = timer.ElapsedMilliseconds;
 
-        if (await SessionRepository.UpdateLastMessageIdAsync(sessionId, last.Id) != 1)
+        if (await SessionRepository.UpdateLastMessageIdAsync(sessionId, last.Id, upper, token) != 1)
             throw new InvalidOperationException("The latest message does not match the allocated session sequence.");
 
         // Persist sender watermarks atomically with the message, including on process shutdown.
         await SessionUnitSettingRepository.UpdateLastSendsAsync(
-            items.GroupBy(x => x.Sender.Id).Select(group => group.Last())
-                .Select(x => (x.Sender.Id, x.Message.Id, x.Message.CreationTime)).ToList(), token);
+            items.GroupBy(x => x.Sender.Id)
+                .Select(group => group.MaxBy(x => x.Message.SessionSeq)!)
+                .Select(x => (x.Sender.Id, sessionId, x.Message.Id, x.Message.SessionSeq, x.Message.CreationTime))
+                .ToList(),
+            token);
         foreach (var item in items)
         {
-            await UpdateQuoteCountAsync(item.Message.QuotePath);
-            await UpdateForwardCountAsync(item.Message.ForwardPath);
+            if (!string.IsNullOrWhiteSpace(item.Message.QuotePath))
+                await UpdateQuoteCountAsync(item.Message.QuotePath);
+            if (!string.IsNullOrWhiteSpace(item.Message.ForwardPath))
+                await UpdateForwardCountAsync(item.Message.ForwardPath);
         }
         var updated = timer.ElapsedMilliseconds;
         token.ThrowIfCancellationRequested();
@@ -173,23 +186,25 @@ public partial class MessageManager
                 sessionId, last.Id);
         }
         var cached = timer.ElapsedMilliseconds;
+        var lockWindowMs = (committed ?? completed) - allocated;
+        var logLevel = (lockWindowMs >= 100 || timer.ElapsedMilliseconds >= 250) ? LogLevel.Warning : LogLevel.Information;
 
         if (items.Count == 1)
         {
             if (committed.HasValue)
-                Logger.LogInformation(
+                Logger.Log(logLevel,
                     "Send transaction MessageId={MessageId} SequenceToCompleteMs={SequenceToCompleteMs} CompleteToCommittedCallbackMs={CompleteToCommittedCallbackMs} SequenceToCommittedCallbackMs={SequenceToCommittedCallbackMs} AfterCommittedCallbackMs={AfterCommittedCallbackMs}",
                     last.Id, beforeComplete - allocated, committed.Value - beforeComplete, committed.Value - allocated, timer.ElapsedMilliseconds - committed.Value);
-            Logger.LogInformation(
-                "CreateMessageAsync MessageId={MessageId} TotalMs={TotalMs} PrepareMs={PrepareMs} SequenceMs={SequenceMs} CachePrepareMs={CachePrepareMs} InsertMs={InsertMs} AttachmentsMs={AttachmentsMs} CacheWriteMs={CacheWriteMs} FinalUpdatesMs={FinalUpdatesMs}",
+            Logger.Log(logLevel,
+                "CreateMessageAsync MessageId={MessageId} TotalMs={TotalMs} PrepareMs={PrepareMs} SequenceMs={SequenceMs} CachePrepareMs={CachePrepareMs} InsertMs={InsertMs} AttachmentsMs={AttachmentsMs} FinalUpdatesMs={FinalUpdatesMs} OutboxAndCommitMs={OutboxAndCommitMs} CacheWriteMs={CacheWriteMs}",
                 last.Id, first.PreparationMs + cached, first.PreparationMs, allocated, beforeInsert - allocated,
-                inserted - beforeInsert, bound - inserted, cached - completed, updated - bound);
+                inserted - beforeInsert, bound - inserted, updated - bound, completed - beforeComplete, cached - completed);
         }
         else
-            Logger.LogInformation(
-                "MessageBatch BatchId={BatchId} Host={Host} FirstId={First} LastId={Last} Count={Count} WaitPredecessorMs={WaitPredecessorMs} SequenceMs={Sequence} InsertMs={Insert} AttachmentsMs={Attachments} UpdatesMs={Updates} CacheMs={Cache} CompleteMs={Complete} SequenceToCommittedCallbackMs={LockWindow} TotalMs={Total}",
+            Logger.Log(logLevel,
+                "MessageBatch BatchId={BatchId} Host={Host} FirstId={First} LastId={Last} Count={Count} WaitPredecessorMs={WaitPredecessorMs} SequenceMs={Sequence} InsertMs={Insert} AttachmentsMs={Attachments} UpdatesMs={Updates} OutboxAndCommitMs={Complete} CacheMs={Cache} SequenceToCommittedCallbackMs={LockWindow} TotalMs={Total}",
                 batchId, Environment.MachineName, first.Message.Id, last.Id, items.Count, waitPredecessorMs, allocated,
-                inserted - beforeInsert, bound - inserted, updated - bound, cached - completed,
-                completed - beforeComplete, committed - allocated, timer.ElapsedMilliseconds);
+                inserted - beforeInsert, bound - inserted, updated - bound,
+                completed - beforeComplete, cached - completed, lockWindowMs, timer.ElapsedMilliseconds);
     }
 }

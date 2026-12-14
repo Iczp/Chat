@@ -117,6 +117,65 @@ public class MessageReportOutbox_Tests : ChatTestBase<MessageReportOutboxTestMod
     }
 
     [Fact]
+    public async Task Batch_deferred_outbox_stages_multiple_messages_without_per_item_save_and_commits_or_rolls_back_atomically()
+    {
+        const long committedFirstId = 711;
+        const long committedSecondId = 712;
+        const long rolledBackId = 713;
+        var contextProvider = ServiceProvider.GetRequiredService<IDbContextProvider<ChatDbContext>>();
+        var uowManager = ServiceProvider.GetRequiredService<IUnitOfWorkManager>();
+        var transaction = new AbpUnitOfWorkOptions { IsTransactional = true };
+
+        using (var uow = uowManager.Begin(transaction, requiresNew: true))
+        {
+            uow.Items[PublishDistributedEventForMessageCreatedLocalEventHandler.DeferOutboxFlushItemKey] = true;
+            var context = await contextProvider.GetDbContextAsync();
+            var sessionId = Guid.NewGuid();
+            context.Add(new Session(sessionId, sessionId.ToString("N"), (Channels)0));
+            AddBatchMessage(context, sessionId, committedFirstId, 1);
+            AddBatchMessage(context, sessionId, committedSecondId, 2);
+            await uow.SaveChangesAsync();
+
+            // Before CompleteAsync, deferred mode buffers outbox records in UnitOfWork rather than per-item SaveChanges.
+            Assert.Equal(0, await context.OutgoingEvents.CountAsync());
+            await uow.CompleteAsync();
+        }
+
+        using (var uow = uowManager.Begin(transaction, requiresNew: true))
+        {
+            uow.Items[PublishDistributedEventForMessageCreatedLocalEventHandler.DeferOutboxFlushItemKey] = true;
+            var context = await contextProvider.GetDbContextAsync();
+            var sessionId = Guid.NewGuid();
+            context.Add(new Session(sessionId, sessionId.ToString("N"), (Channels)0));
+            AddBatchMessage(context, sessionId, rolledBackId, 1);
+            await uow.SaveChangesAsync();
+            await uow.RollbackAsync();
+        }
+
+        await WithUnitOfWorkAsync(async () =>
+        {
+            var context = await contextProvider.GetDbContextAsync();
+            Assert.True(await context.Message.AnyAsync(x => x.Id == committedFirstId));
+            Assert.True(await context.Message.AnyAsync(x => x.Id == committedSecondId));
+            Assert.False(await context.Message.AnyAsync(x => x.Id == rolledBackId));
+            Assert.Equal(2, await context.OutgoingEvents.CountAsync(x => x.EventName == "chat.message.report.v1"));
+            Assert.Equal(2, await context.OutgoingEvents.CountAsync(x => x.EventName == "chat.message.realtime.v1"));
+            Assert.Equal(6, await context.OutgoingEvents.CountAsync());
+        });
+
+        static void AddBatchMessage(ChatDbContext context, Guid sessionId, long messageId, long seq)
+        {
+            var message = new Message(new SessionUnitCacheItem { SessionId = sessionId });
+            message.SetSessionSeq(seq);
+            message.SetShortId(messageId.ToString());
+            context.Add(message);
+            context.Entry(message).Property(x => x.Id).CurrentValue = messageId;
+            context.Entry(message).Property(x => x.SenderSessionUnitId).CurrentValue = null;
+            context.Entry(message).Property(x => x.SenderId).CurrentValue = null;
+        }
+    }
+
+    [Fact]
     public async Task Ai_stage_uses_the_outbox_and_repeated_delivery_reuses_the_persisted_run()
     {
         var sessionId = Guid.NewGuid();

@@ -41,8 +41,24 @@ public class SessionSequenceRepository_Tests : ChatTestBase<MessageQueryReviewTe
             Assert.Equal(12L, stored.LastSendMessageId);
             Assert.Equal(sent, stored.LastSendTime);
 
+            // Sequence-aware overload updates monotonically without incoming Chat_Message table join.
+            await repository.UpdateLastSendsAsync([(unit, sessionId, 11L, 2L, sent.AddMinutes(2))], default);
+            stored = await db.SessionUnitSetting.AsNoTracking().SingleAsync(x => x.SessionUnitId == unit);
+            Assert.Equal(12L, stored.LastSendMessageId);
+
+            await repository.UpdateLastSendsAsync([
+                (unit, sessionId, 9L, 4L, sent.AddMinutes(4)),
+                (unit, sessionId, 12L, 3L, sent)
+            ], default);
+            var seqUpdated = await db.SessionUnitSetting.AsNoTracking().SingleAsync(x => x.SessionUnitId == unit);
+            Assert.Equal(9L, seqUpdated.LastSendMessageId);
+            Assert.Equal(sent.AddMinutes(4), seqUpdated.LastSendTime);
+
             var sessions = ServiceProvider.GetRequiredService<ISessionRepository>();
-            Assert.Equal(1, await sessions.UpdateLastMessageIdAsync(sessionId, 9));
+            Assert.Equal(0, await sessions.UpdateLastMessageIdAsync(sessionId, 9, expectedLastMessageSeq: 3));
+            Assert.Equal(12L, (await db.Session.AsNoTracking().SingleAsync(x => x.Id == sessionId)).LastMessageId);
+            Assert.Equal(1, await sessions.UpdateLastMessageIdAsync(sessionId, 9, expectedLastMessageSeq: 4));
+            Assert.Equal(0, await sessions.UpdateLastMessageIdAsync(sessionId, 12, expectedLastMessageSeq: 3));
             Assert.Equal(0, await sessions.UpdateLastMessageIdAsync(sessionId, 12));
             Assert.Equal(9L, (await db.Session.AsNoTracking().SingleAsync(x => x.Id == sessionId)).LastMessageId);
             await repository.UpdateLastSendsAsync([(unit, 9L, sent.AddMinutes(4)), (unit, 12L, sent)], default);

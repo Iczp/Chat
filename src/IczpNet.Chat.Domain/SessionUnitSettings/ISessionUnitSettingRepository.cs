@@ -10,4 +10,8 @@ public interface ISessionUnitSettingRepository : IRepository<SessionUnitSetting>
 
     Task UpdateLastSendsAsync(System.Collections.Generic.IReadOnlyList<(Guid Unit, long Id, DateTime Time)> sends,
         System.Threading.CancellationToken cancellationToken);
+
+    Task UpdateLastSendsAsync(
+        System.Collections.Generic.IReadOnlyList<(Guid Unit, Guid SessionId, long Id, long SessionSeq, DateTime Time)> sends,
+        System.Threading.CancellationToken cancellationToken);
 }

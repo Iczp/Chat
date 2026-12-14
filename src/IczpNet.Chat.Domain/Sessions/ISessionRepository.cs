@@ -9,6 +9,8 @@ public interface ISessionRepository : IRepository<Session, Guid>
 {
     Task<int> UpdateLastMessageIdAsync(Guid sessionId, long lastMessageId);
 
+    Task<int> UpdateLastMessageIdAsync(Guid sessionId, long lastMessageId, long expectedLastMessageSeq, CancellationToken cancellationToken = default);
+
     /// <summary>
     /// 更新当前会话的消息序号(原子递增)
     /// </summary>

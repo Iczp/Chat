@@ -36,18 +36,28 @@ public class PublishDistributedEventForMessageCreatedLocalEventHandler(
     public ICurrentHosted CurrentHosted { get; } = currentHosted;
     public IDistributedEventBus DistributedEventBus { get; } = distributedEventBus;
 
+    public const string DeferOutboxFlushItemKey = "Chat:MessageBatch:DeferOutboxFlush";
+
     protected string HandlerName => $"[{nameof(PublishDistributedEventForMessageCreatedLocalEventHandler)}]";
 
     [UnitOfWork]
     public async Task HandleEventAsync(EntityCreatedEventData<Message> eventData)
     {
         var message = eventData.Entity;
-        Logger.LogDebug("Created message {MessageId}", message.Id);
+        if (Logger.IsEnabled(LogLevel.Debug))
+        {
+            Logger.LogDebug("Created message {MessageId}", message.Id);
+        }
         await PublishDistributedEventAsync(message);
     }
 
     protected virtual async Task PublishDistributedEventAsync(Message message, bool onUnitOfWorkComplete = true, bool useOutbox = true)
     {
+        var deferOutboxFlush = onUnitOfWorkComplete &&
+            unitOfWorkManager.Current?.Items.TryGetValue(DeferOutboxFlushItemKey, out var deferFlag) == true &&
+            deferFlag is true;
+        var stageOnComplete = deferOutboxFlush;
+
         var reportDispatched = reportOptions.Value.DurableFactsEnabled;
         var aiDispatched = aiOptions.Value.DurableDispatchEnabled;
         var realtimeDispatched = messageOptions.Value.DurableRealtimeDispatchEnabled;
@@ -58,7 +68,7 @@ public class PublishDistributedEventForMessageCreatedLocalEventHandler(
             var sessionId = RequireTransactionalDispatch<MessageReportRequestedEto>(message, useOutbox);
             await DistributedEventBus.PublishAsync(
                 new MessageReportRequestedEto(CurrentTenant.Id, message.Id, sessionId, message.SessionSeq),
-                onUnitOfWorkComplete: false, useOutbox: true);
+                onUnitOfWorkComplete: stageOnComplete, useOutbox: true);
         }
         if (aiDispatched && message.ReceiverId.HasValue &&
             message.ReceiverId != message.SenderId && message.SenderSessionUnitId.HasValue)
@@ -66,14 +76,14 @@ public class PublishDistributedEventForMessageCreatedLocalEventHandler(
             var sessionId = RequireTransactionalDispatch<MessageAiRequestedEto>(message, useOutbox);
             await DistributedEventBus.PublishAsync(
                 new MessageAiRequestedEto(CurrentTenant.Id, message.Id, sessionId, message.SessionSeq),
-                onUnitOfWorkComplete: false, useOutbox: true);
+                onUnitOfWorkComplete: stageOnComplete, useOutbox: true);
         }
         if (realtimeDispatched)
         {
             var sessionId = RequireTransactionalDispatch<MessageRealtimeRequestedEto>(message, useOutbox);
             await DistributedEventBus.PublishAsync(
                 new MessageRealtimeRequestedEto(CurrentTenant.Id, message.Id, sessionId, message.SessionSeq),
-                onUnitOfWorkComplete: false, useOutbox: true);
+                onUnitOfWorkComplete: stageOnComplete, useOutbox: true);
         }
         if (callCenterDispatched && message.MessageType != MessageTypes.Cmd &&
             (message.SenderType is ChatObjectTypeEnums.ShopKeeper or ChatObjectTypeEnums.ShopWaiter ||
@@ -82,7 +92,7 @@ public class PublishDistributedEventForMessageCreatedLocalEventHandler(
             var sessionId = RequireTransactionalDispatch<MessageCallCenterRequestedEto>(message, useOutbox);
             await DistributedEventBus.PublishAsync(
                 new MessageCallCenterRequestedEto(CurrentTenant.Id, message.Id, sessionId, message.SessionSeq),
-                onUnitOfWorkComplete: false, useOutbox: true);
+                onUnitOfWorkComplete: stageOnComplete, useOutbox: true);
         }
 
         var eventData = new MessageSentEto()
@@ -105,12 +115,15 @@ public class PublishDistributedEventForMessageCreatedLocalEventHandler(
             var sessionId = RequireTransactionalDispatch<MessageDeveloperRequestedEto>(message, useOutbox);
             await DistributedEventBus.PublishAsync(
                 new MessageDeveloperRequestedEto(CurrentTenant.Id, message.Id, sessionId, message.SessionSeq),
-                onUnitOfWorkComplete: false, useOutbox: true);
+                onUnitOfWorkComplete: stageOnComplete, useOutbox: true);
         }
 
         await DistributedEventBus.PublishAsync(eventData, onUnitOfWorkComplete, useOutbox);
 
-        Logger.LogInformation($"{HandlerName} {eventData}");
+        if (Logger.IsEnabled(LogLevel.Debug))
+        {
+            Logger.LogDebug("{HandlerName} {EventData}", HandlerName, eventData);
+        }
     }
 
     private Guid RequireTransactionalDispatch<TEvent>(Message message, bool useOutbox)
