@@ -27,7 +27,10 @@ public class SessionRepository(IDbContextProvider<ChatDbContext> dbContextProvid
     public Task<long> UpdateLastMessageSeqAsync(Guid sessionId, CancellationToken cancellationToken = default)
         => AllocateMessageRangeAsync(sessionId, 1, cancellationToken);
 
-    public async Task<long> AllocateMessageRangeAsync(Guid sessionId, int count, CancellationToken cancellationToken = default)
+    public Task<long> AllocateMessageRangeAsync(Guid sessionId, int count, CancellationToken cancellationToken = default)
+        => AllocateMessageRangeAsync(sessionId, count, lastMessageId: null, cancellationToken);
+
+    public async Task<long> AllocateMessageRangeAsync(Guid sessionId, int count, long? lastMessageId, CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(count);
         var _dbContext = await GetDbContextAsync();
@@ -47,9 +50,17 @@ public class SessionRepository(IDbContextProvider<ChatDbContext> dbContextProvid
 
         // Keep the increment and read in the same transaction until the messages are saved.
         var session = _dbContext.Session.Where(x => x.Id == sessionId);
-        var affected = await session.ExecuteUpdateAsync(
-            setters => setters.SetProperty(x => x.LastMessageSeq, x => x.LastMessageSeq + count),
-            cancellationToken);
+        var now = Clock.Now;
+        var affected = lastMessageId.HasValue && lastMessageId.Value > 0
+            ? await session.ExecuteUpdateAsync(
+                setters => setters
+                    .SetProperty(x => x.LastMessageSeq, x => x.LastMessageSeq + count)
+                    .SetProperty(x => x.LastMessageId, lastMessageId.Value)
+                    .SetProperty(x => x.LastModificationTime, now),
+                cancellationToken)
+            : await session.ExecuteUpdateAsync(
+                setters => setters.SetProperty(x => x.LastMessageSeq, x => x.LastMessageSeq + count),
+                cancellationToken);
         if (affected != 1)
         {
             throw new InvalidOperationException($"Session {sessionId} was not found.");
@@ -66,6 +77,14 @@ public class SessionRepository(IDbContextProvider<ChatDbContext> dbContextProvid
             property.CurrentValue = sessionSeq;
             property.OriginalValue = sessionSeq;
             property.IsModified = false;
+
+            if (lastMessageId.HasValue && lastMessageId.Value > 0)
+            {
+                var lastIdProp = entry.Property(x => x.LastMessageId);
+                lastIdProp.CurrentValue = lastMessageId.Value;
+                lastIdProp.OriginalValue = lastMessageId.Value;
+                lastIdProp.IsModified = false;
+            }
         }
 
         return sessionSeq;

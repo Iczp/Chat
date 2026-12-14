@@ -19,4 +19,7 @@ public interface ISessionRepository : IRepository<Session, Guid>
 
     /// <summary>Reserve a contiguous range and return its inclusive upper bound.</summary>
     Task<long> AllocateMessageRangeAsync(Guid sessionId, int count, CancellationToken cancellationToken = default);
+
+    /// <summary>Reserve a contiguous range and optionally update LastMessageId in the same SQL statement.</summary>
+    Task<long> AllocateMessageRangeAsync(Guid sessionId, int count, long? lastMessageId, CancellationToken cancellationToken = default);
 }
