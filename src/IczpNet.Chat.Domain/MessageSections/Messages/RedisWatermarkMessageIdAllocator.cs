@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using IczpNet.Chat.RedisServices;
@@ -32,51 +33,62 @@ public class RedisWatermarkMessageIdAllocator(
 local count = tonumber(ARGV[1])
 if not count or count <= 0 then return {'ERR', 'INVALID_COUNT'} end
 local currentStr = redis.call('HGET', KEYS[1], 'CurrentId')
-local reservedStr = redis.call('HGET', KEYS[1], 'ReservedMaxId')
-if not currentStr or not reservedStr then
+local remStr = redis.call('HGET', KEYS[1], 'Remaining')
+if not currentStr or not remStr or string.find(currentStr, '[^0-9]') then
     return {'ERR', 'NEED_INIT_GLOBAL'}
 end
-local currentId = tonumber(currentStr)
-local reservedMaxId = tonumber(reservedStr)
-if currentId + count > reservedMaxId then
+local rem = tonumber(remStr)
+if not rem or rem < count then
     return {'ERR', 'NEED_RESERVE'}
 end
-local endId = redis.call('HINCRBY', KEYS[1], 'CurrentId', count)
-local remaining = reservedMaxId - endId
-return {'OK', tostring(endId), tostring(remaining)}";
+local newRem = redis.call('HINCRBY', KEYS[1], 'Remaining', -count)
+redis.call('HINCRBY', KEYS[1], 'CurrentId', count)
+local endIdStr = redis.call('HGET', KEYS[1], 'CurrentId')
+return {'OK', endIdStr, tostring(newRem)}";
 
     private const string AllocateBothLua = @"
 local count = tonumber(ARGV[1])
 if not count or count <= 0 then return {'ERR', 'INVALID_COUNT'} end
 local currentStr = redis.call('HGET', KEYS[1], 'CurrentId')
-local reservedStr = redis.call('HGET', KEYS[1], 'ReservedMaxId')
-if not currentStr or not reservedStr then
+local remStr = redis.call('HGET', KEYS[1], 'Remaining')
+if not currentStr or not remStr or string.find(currentStr, '[^0-9]') then
     return {'ERR', 'NEED_INIT_GLOBAL'}
 end
 local maxSeqStr = redis.call('HGET', KEYS[2], 'MaxSeq')
 if not maxSeqStr then
     return {'ERR', 'NEED_INIT_SESSION'}
 end
-local currentId = tonumber(currentStr)
-local reservedMaxId = tonumber(reservedStr)
-if currentId + count > reservedMaxId then
+local rem = tonumber(remStr)
+if not rem or rem < count then
     return {'ERR', 'NEED_RESERVE'}
 end
-local endId = redis.call('HINCRBY', KEYS[1], 'CurrentId', count)
+local newRem = redis.call('HINCRBY', KEYS[1], 'Remaining', -count)
+redis.call('HINCRBY', KEYS[1], 'CurrentId', count)
+local endIdStr = redis.call('HGET', KEYS[1], 'CurrentId')
 local endSeq = redis.call('HINCRBY', KEYS[2], 'MaxSeq', count)
-local remaining = reservedMaxId - endId
-return {'OK', tostring(endId), tostring(endSeq), tostring(remaining)}";
+return {'OK', endIdStr, tostring(endSeq), tostring(newRem)}";
 
     private const string ExtendGlobalWatermarkLua = @"
-local current = tonumber(redis.call('HGET', KEYS[1], 'CurrentId')) or 0
-local reserved = tonumber(redis.call('HGET', KEYS[1], 'ReservedMaxId')) or 0
-local startId = tonumber(ARGV[1])
-local endId = tonumber(ARGV[2])
-if reserved >= endId then
+local function u64_gte(a, b)
+    if string.len(a) ~= string.len(b) then
+        return string.len(a) > string.len(b)
+    end
+    return a >= b
+end
+local current = redis.call('HGET', KEYS[1], 'CurrentId')
+local reserved = redis.call('HGET', KEYS[1], 'ReservedMaxId')
+local remStr = redis.call('HGET', KEYS[1], 'Remaining')
+local prevEnd = ARGV[1]
+local endId = ARGV[2]
+local stepStr = ARGV[3]
+if reserved and remStr and not string.find(reserved, '[^0-9]') and u64_gte(reserved, endId) then
     return 0
 end
-local nextCurrent = (current > (startId - 1)) and current or (startId - 1)
-redis.call('HSET', KEYS[1], 'CurrentId', tostring(nextCurrent), 'ReservedMaxId', tostring(endId))
+local nextCurrent = prevEnd
+if current and not string.find(current, '[^0-9]') and u64_gte(current, prevEnd) then
+    nextCurrent = current
+end
+redis.call('HSET', KEYS[1], 'CurrentId', nextCurrent, 'ReservedMaxId', endId, 'Remaining', stepStr)
 redis.call('HINCRBY', KEYS[1], 'Epoch', 1)
 return 1";
 
@@ -187,10 +199,15 @@ return 1";
         {
             var step = Math.Max(IdWatermark.DefaultStepSize, minNeeded);
             var range = await watermarkRepository.ReserveRangeAsync(IdWatermark.MessageIdKey, step, cancellationToken);
+            var actualStep = range.EndId - range.StartId + 1;
             await Database.ScriptEvaluateAsync(
                 ExtendGlobalWatermarkLua,
                 [GlobalIdStateKey],
-                [range.StartId, range.EndId]);
+                [
+                    (range.StartId - 1).ToString(CultureInfo.InvariantCulture),
+                    range.EndId.ToString(CultureInfo.InvariantCulture),
+                    actualStep.ToString(CultureInfo.InvariantCulture)
+                ]);
 
             Logger.LogInformation(
                 "Reserved Redis global message ID watermark range [{StartId}..{EndId}]",

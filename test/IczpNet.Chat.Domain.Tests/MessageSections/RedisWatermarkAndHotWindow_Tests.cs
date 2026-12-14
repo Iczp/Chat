@@ -38,7 +38,7 @@ public class RedisWatermarkAndHotWindow_Tests : ChatDomainTestBase
         var prefix = "v6-wm-test:" + Guid.NewGuid().ToString("N") + ":";
         var db = redis.GetDatabase();
 
-        long nextAvailable = 1_000_000L;
+        long nextAvailable = 258_208_971_360_333_824L;
         var watermarkRepo = Substitute.For<IIdWatermarkRepository>();
         watermarkRepo.ReserveRangeAsync(Arg.Any<string>(), Arg.Any<int?>(), Arg.Any<CancellationToken>())
             .Returns(ci =>
@@ -52,8 +52,8 @@ public class RedisWatermarkAndHotWindow_Tests : ChatDomainTestBase
 
         var sessionId = Guid.NewGuid();
         var a1 = await allocator.AllocateBatchAsync(sessionId, 3, _ => Task.FromResult(new SessionSeqBaseline(10, 10, 999L)));
-        Assert.Equal(1_000_000L, a1.StartMessageId);
-        Assert.Equal(1_000_002L, a1.EndMessageId);
+        Assert.Equal(258_208_971_360_333_824L, a1.StartMessageId);
+        Assert.Equal(258_208_971_360_333_826L, a1.EndMessageId);
         Assert.Equal(11L, a1.StartSessionSeq);
         Assert.Equal(13L, a1.EndSessionSeq);
 
