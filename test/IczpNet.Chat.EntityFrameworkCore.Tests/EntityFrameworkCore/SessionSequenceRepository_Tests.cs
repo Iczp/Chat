@@ -1,6 +1,7 @@
 using System;
 using System.Threading.Tasks;
 using IczpNet.Chat.Enums;
+using IczpNet.Chat.MessageSections.Messages;
 using IczpNet.Chat.Sessions;
 using IczpNet.Chat.SessionUnitSettings;
 using Microsoft.EntityFrameworkCore;
@@ -20,9 +21,16 @@ public class SessionSequenceRepository_Tests : ChatTestBase<MessageQueryReviewTe
         {
             var db = await ServiceProvider.GetRequiredService<IDbContextProvider<ChatDbContext>>().GetDbContextAsync();
             await db.Database.ExecuteSqlRawAsync("PRAGMA foreign_keys=OFF");
+            var sessionId = Guid.NewGuid();
             var unit = Guid.NewGuid();
+            await MessageVisibilityQuery_Tests.InsertAsync<Session>(db,
+                new() { ["Id"] = sessionId, ["LastMessageSeq"] = 4L, ["LastMessageId"] = 12L });
+            long seq = 0;
+            foreach (var id in new long[] { 10, 11, 12, 9 })
+                await MessageVisibilityQuery_Tests.InsertAsync<Message>(db,
+                    new() { ["Id"] = id, ["SessionId"] = sessionId, ["SessionSeq"] = ++seq });
             await MessageVisibilityQuery_Tests.InsertAsync<SessionUnitSetting>(db,
-                new() { ["SessionUnitId"] = unit, ["SessionId"] = Guid.NewGuid() });
+                new() { ["SessionUnitId"] = unit, ["SessionId"] = sessionId });
             var repository = ServiceProvider.GetRequiredService<ISessionUnitSettingRepository>();
             var sent = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
             await repository.UpdateLastSendsAsync([(unit, 12L, sent), (unit, 10L, sent.AddMinutes(1))], default);
@@ -32,6 +40,16 @@ public class SessionSequenceRepository_Tests : ChatTestBase<MessageQueryReviewTe
             var stored = await db.SessionUnitSetting.AsNoTracking().SingleAsync(x => x.SessionUnitId == unit);
             Assert.Equal(12L, stored.LastSendMessageId);
             Assert.Equal(sent, stored.LastSendTime);
+
+            var sessions = ServiceProvider.GetRequiredService<ISessionRepository>();
+            Assert.Equal(1, await sessions.UpdateLastMessageIdAsync(sessionId, 9));
+            Assert.Equal(0, await sessions.UpdateLastMessageIdAsync(sessionId, 12));
+            Assert.Equal(9L, (await db.Session.AsNoTracking().SingleAsync(x => x.Id == sessionId)).LastMessageId);
+            await repository.UpdateLastSendsAsync([(unit, 9L, sent.AddMinutes(4)), (unit, 12L, sent)], default);
+            Assert.Equal(0, await repository.UpdateLastSendMessageAsync(unit, 12, sent));
+            var latest = await db.SessionUnitSetting.AsNoTracking().SingleAsync(x => x.SessionUnitId == unit);
+            Assert.Equal(9L, latest.LastSendMessageId);
+            Assert.Equal(sent.AddMinutes(4), latest.LastSendTime);
         });
     }
 

@@ -70,7 +70,8 @@ public class SessionUnitRepository(IDbContextProvider<ChatDbContext> dbContextPr
         var context = await GetDbContextAsync();
         var query = context.SessionUnit
             .Where(x => x.SessionId == sessionId && !x.IsDeleted)
-            .Where(x => x.LastMessageId == null || x.LastMessageId < lastMessageId);
+            .Where(x => context.Message.Any(next => next.Id == lastMessageId && next.SessionId == x.SessionId
+                && !context.Message.Any(prior => prior.Id == x.LastMessageId && prior.SessionSeq >= next.SessionSeq)));
         if (sessionUnitIdList is { Count: > 0 })
         {
             query = query.Where(x => sessionUnitIdList.Contains(x.Id));
@@ -84,9 +85,11 @@ public class SessionUnitRepository(IDbContextProvider<ChatDbContext> dbContextPr
     protected virtual async Task<int> UpdateSenderLastMessageIdAsync(IQueryable<SessionUnit> query, Guid senderSessionUnitId, long lastMessageId, long? ticks)
     {
         var newTicks = ticks ?? new DateTimeOffset(Clock.Now).ToUnixTimeMilliseconds();
+        var context = await GetDbContextAsync();
         return await query
              .Where(x => x.Id == senderSessionUnitId)
-             .Where(x => x.LastMessageId == null || x.LastMessageId < lastMessageId)
+             .Where(x => context.Message.Any(next => next.Id == lastMessageId && next.SessionId == x.SessionId
+                && !context.Message.Any(prior => prior.Id == x.LastMessageId && prior.SessionSeq >= next.SessionSeq)))
              .ExecuteUpdateAsync(s => s
                  .SetProperty(b => b.LastModificationTime, b => Clock.Now)
                  .SetProperty(b => b.LastMessageId, b => lastMessageId)
@@ -328,10 +331,30 @@ public class SessionUnitRepository(IDbContextProvider<ChatDbContext> dbContextPr
         var state = await context.SessionUnit.AsNoTracking().Where(unit => ids.Contains(unit.Id))
             .Select(unit => new
             {
-                unit.Id, unit.LastMessageId, unit.Setting.CounterVersion,
+                unit.Id, unit.SessionId, unit.LastMessageId, unit.Setting.CounterVersion,
                 unit.Setting.ClearBadgeSessionSeq, unit.Setting.BadgeAppliedSeq
             })
             .ToDictionaryAsync(unit => unit.Id);
+        // Compare changed watermarks by session sequence in one bounded lookup per
+        // chunk. IDs from different Snowflake nodes need not follow commit order.
+        var changed = new HashSet<long>();
+        foreach (var item in items)
+        {
+            if (state.TryGetValue(item.Id, out var unit) && item.LastMessageId is long incoming
+                && incoming != unit.LastMessageId)
+            {
+                changed.Add(incoming);
+                if (unit.LastMessageId is long previous) changed.Add(previous);
+            }
+        }
+        var positions = new Dictionary<long, (Guid? Session, long Seq)>();
+        foreach (var chunk in changed.Chunk(500))
+        {
+            var messages = await context.Message.AsNoTracking().Where(x => chunk.Contains(x.Id))
+                .Select(x => new { x.Id, x.SessionId, x.SessionSeq }).ToListAsync(GetCancellationToken());
+            foreach (var message in messages)
+                positions[message.Id] = (message.SessionId, message.SessionSeq);
+        }
         var current = new List<SessionUnitCacheItem>();
         var staleWithKnownBaseline = new List<Guid>();
         var unsequenced = new List<Guid>();
@@ -343,7 +366,11 @@ public class SessionUnitRepository(IDbContextProvider<ChatDbContext> dbContextPr
                 if (unit.ClearBadgeSessionSeq.HasValue) staleWithKnownBaseline.Add(unit.Id);
                 continue;
             }
-            if (!unit.LastMessageId.HasValue || unit.LastMessageId <= item.LastMessageId)
+            if (item.LastMessageId is not long incoming) continue;
+            if (unit.LastMessageId == incoming ||
+                (positions.TryGetValue(incoming, out var next) && next.Session == unit.SessionId &&
+                 (unit.LastMessageId is not long previous ||
+                  (positions.TryGetValue(previous, out var prior) && next.Seq > prior.Seq))))
             {
                 current.Add(item);
                 if (unit.BadgeAppliedSeq > 0) unsequenced.Add(unit.Id);

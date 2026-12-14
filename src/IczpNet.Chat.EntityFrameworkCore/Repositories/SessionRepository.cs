@@ -17,7 +17,9 @@ public class SessionRepository(IDbContextProvider<ChatDbContext> dbContextProvid
 
         return await context.Session
             .Where(x => x.Id == sessionId)
-            .Where(x => x.LastMessageId == null || x.LastMessageId.Value < lastMessageId)
+            // A different node can commit a smaller Snowflake ID after a larger one.
+            .Where(x => context.Message.Any(message => message.Id == lastMessageId
+                && message.SessionId == x.Id && message.SessionSeq == x.LastMessageSeq))
             .ExecuteUpdateAsync(s => s
                 .SetProperty(b => b.LastModificationTime, b => Clock.Now)
                 .SetProperty(b => b.LastMessageId, b => lastMessageId)

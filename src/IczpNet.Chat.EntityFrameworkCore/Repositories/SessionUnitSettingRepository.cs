@@ -28,7 +28,10 @@ public class SessionUnitSettingRepository(
         var context = await GetDbContextAsync();
         return await context.SessionUnitSetting
             .Where(x => x.SessionUnitId == senderSessionUnitId)
-            .Where(x => x.LastSendMessageId == null || x.LastSendMessageId.Value < lastSendMessageId)
+            .Where(x => context.Message.Any(next => next.Id == lastSendMessageId
+                && next.SessionId == x.SessionId
+                && !context.Message.Any(previous => previous.Id == x.LastSendMessageId
+                    && previous.SessionSeq >= next.SessionSeq)))
             .ExecuteUpdateAsync(s => s
                 .SetProperty(b => b.LastModificationTime, b => Clock.Now)
                 .SetProperty(b => b.LastSendMessageId, b => lastSendMessageId)
@@ -40,7 +43,14 @@ public class SessionUnitSettingRepository(
     {
         if (sends.Count == 0) return;
         var context = await GetDbContextAsync();
-        var latest = sends.GroupBy(x => x.Unit).Select(g => g.MaxBy(x => x.Id)).ToList();
+        var latest = sends.ToList();
+        if (sends.DistinctBy(x => x.Unit).Count() != sends.Count)
+        {
+            var ids = sends.Select(x => x.Id).Distinct().ToArray();
+            var sequences = await context.Message.AsNoTracking().Where(x => ids.Contains(x.Id))
+                .ToDictionaryAsync(x => x.Id, x => x.SessionSeq, cancellationToken);
+            latest = sends.GroupBy(x => x.Unit).Select(g => g.MaxBy(x => sequences[x.Id])).ToList();
+        }
         if (latest.Count == 1 || !context.Database.IsSqlServer())
         {
             foreach (var (unit, id, time) in latest)
@@ -50,6 +60,8 @@ public class SessionUnitSettingRepository(
 
         var entity = context.Model.FindEntityType(typeof(SessionUnitSetting))!;
         var table = context.GetService<ISqlGenerationHelper>().DelimitIdentifier(entity.GetTableName()!, entity.GetSchema());
+        var message = context.Model.FindEntityType(typeof(IczpNet.Chat.MessageSections.Messages.Message))!;
+        var messages = context.GetService<ISqlGenerationHelper>().DelimitIdentifier(message.GetTableName()!, message.GetSchema());
         var parameters = new List<object> { Clock.Now };
         var rows = new List<string>();
         foreach (var (unit, id, time) in latest)
@@ -62,7 +74,9 @@ public class SessionUnitSettingRepository(
             UPDATE t SET LastModificationTime = {0}, LastSendMessageId = v.Id, LastSendTime = v.SentAt
             FROM {{table}} AS t
             JOIN (VALUES {{string.Join(",", rows)}}) AS v(UnitId, Id, SentAt) ON t.SessionUnitId = v.UnitId
-            WHERE t.LastSendMessageId IS NULL OR t.LastSendMessageId < v.Id
+            JOIN {{messages}} AS incoming ON incoming.Id = v.Id AND incoming.SessionId = t.SessionId
+            LEFT JOIN {{messages}} AS prior ON prior.Id = t.LastSendMessageId
+            WHERE prior.Id IS NULL OR prior.SessionSeq < incoming.SessionSeq
             """;
         await context.Database.ExecuteSqlRawAsync(sql, parameters, cancellationToken);
     }

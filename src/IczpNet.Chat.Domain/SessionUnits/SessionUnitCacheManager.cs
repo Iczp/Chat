@@ -310,10 +310,17 @@ public class SessionUnitCacheManager : RedisService, ISessionUnitCacheManager
     // Keep the unit hash and every list index on the same message version so a
     // delayed event cannot leave a newer score paired with older hash fields.
     private const string SetLastMessageStateScript = @"
-local currentLastMessageId = redis.call('HGET', KEYS[1], ARGV[2])
-if currentLastMessageId and tonumber(currentLastMessageId) > tonumber(ARGV[4]) then
-    return 0
+local seq = tonumber(ARGV[9])
+local currentSeq = tonumber(redis.call('HGET', KEYS[1], 'LastMessageSeq')) or 0
+if seq < currentSeq then return 0 end
+if seq == 0 then
+    local previous = redis.call('HGET', KEYS[1], ARGV[2])
+    local incoming = ARGV[4]
+    if previous and (#previous > #incoming or (#previous == #incoming and previous > incoming)) then
+        return 0
+    end
 end
+redis.call('HSET', KEYS[1], 'LastMessageSeq', ARGV[9])
 
 local sorting = tonumber(redis.call('HGET', KEYS[1], ARGV[6]))
 if not sorting then
@@ -341,6 +348,7 @@ return 1";
         RedisKey? ownerBoxFriendsSetKey,
         SessionUnitElement element,
         long lastMessageId,
+        long sessionSeq,
         long ticks,
         long sorting)
     {
@@ -351,7 +359,7 @@ return 1";
         _ = batch.ScriptEvaluateAsync(
             SetLastMessageStateScript,
             keys,
-            [element, F_LastMessageId, F_Ticks, lastMessageId, ticks, F_Sorting, sorting, FriendScore.Multiplier]);
+            [element, F_LastMessageId, F_Ticks, lastMessageId, ticks, F_Sorting, sorting, FriendScore.Multiplier, sessionSeq]);
     }
 
     private const string SetPinningScript = @"
@@ -1501,6 +1509,7 @@ return 1";
                 ownerBoxFriendsSetKey,
                 element,
                 lastMessageId,
+                message.SessionSeq,
                 ticks,
                 sorting);
 
@@ -1513,10 +1522,8 @@ return 1";
             // Sender
             if (isSender)
             {
-                // expire
-                //LastSendMessageId
-                _ = batch.HashSetAsync(unitKey, F_LastSendMessageId, lastMessageId);
-                _ = batch.HashSetAsync(unitKey, F_LastSendTime, message.CreationTime.ToRedisValue());
+                _ = batch.ScriptEvaluateAsync(SetLastSendScript, [unitKey],
+                    [message.SessionSeq, F_LastSendMessageId, lastMessageId, F_LastSendTime, message.CreationTime.ToRedisValue()]);
                 continue;
             }
 
@@ -2559,19 +2566,29 @@ return 1";
         await Database.SortedSetRemoveAsync(SessionMessageSetKey(sessionId), messageId);
     }
 
+    // A sender can receive an older send callback after a newer one. The sender
+    // watermark is independent of messages received from other members.
+    private const string SetLastSendScript = @"
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+local seq = tonumber(ARGV[1])
+local current = tonumber(redis.call('HGET', KEYS[1], 'LastSendSessionSeq')) or 0
+if seq < current then return 0 end
+if seq == 0 then
+    local previous = redis.call('HGET', KEYS[1], ARGV[2])
+    if previous and (#previous > #ARGV[3] or (#previous == #ARGV[3] and previous > ARGV[3])) then
+        return 0
+    end
+end
+redis.call('HMSET', KEYS[1], 'LastSendSessionSeq', ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5])
+return 1";
+
     public async Task UpdateLastMessageAsync(SessionUnitCacheItem sender, Message message)
     {
-        //var unit = await GetAsync(sender.Id);
+        ArgumentNullException.ThrowIfNull(sender);
         var batch = Database.CreateBatch();
         var writes = new List<Task>();
-        var lastMessageId = message.Id;
-        if (sender == null && lastMessageId > sender.LastSendMessageId)
-        {
-            var unitKey = UnitHashKey(sender.Id);
-            writes.Add(batch.HashSetAsync(unitKey, F_LastMessageId, lastMessageId));
-            writes.Add(batch.HashSetAsync(unitKey, F_LastSendMessageId, lastMessageId));
-            writes.Add(batch.HashSetAsync(unitKey, F_LastSendTime, message.CreationTime.ToRedisValue()));
-        }
+        writes.Add(batch.ScriptEvaluateAsync(SetLastSendScript, [UnitHashKey(sender.Id)],
+            [message.SessionSeq, F_LastSendMessageId, message.Id, F_LastSendTime, message.CreationTime.ToRedisValue()]));
         // session last message id
         if (sender.SessionId.HasValue)
         {
