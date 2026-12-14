@@ -71,7 +71,7 @@ public partial class MessageAppService
                 (await ChangeRepository.ReadSoftDeletedIdsAsync(scope, unresolved, token)).ToHashSet();
             var bodies = (await MapAuthoritativeMessagesAsync(states.Values
                 .Where(x => !x.IsDeleted && !x.Message.IsRollbacked && !x.Message.RollbackTime.HasValue)
-                .Select(x => x.Message).ToList(), token)).ToDictionary(x => x.Id);
+                .Select(x => x.Message).ToList(), token, input.CompactSenders)).ToDictionary(x => x.Id);
 
             foreach (var id in ids)
             {
@@ -174,7 +174,7 @@ public partial class MessageAppService
         var count = messages.Count;
         var more = count > maxResultCount;
         if (more) messages.RemoveAt(messages.Count - 1);
-        var items = await MapAuthoritativeMessagesAsync(messages, token);
+        var items = await MapAuthoritativeMessagesAsync(messages, token, compactSenders);
         var nextCursorId = more ? ToSeq(messages[^1].Id) : null;
         var nextCursorSeq = more ? ToSeq(messages[^1].SessionSeq) : null;
         object extra = compactSenders
@@ -212,7 +212,7 @@ public partial class MessageAppService
         var scope = new MessageChangeUnitScope(sessionUnit.Id, sessionUnit.SessionId!.Value, sessionUnit.OwnerId, null);
         var window = await ChangeRepository.ReadWindowBySeqAsync(
             scope, afterSeq, beforeSeq, throughSeq, maxResultCount, descending, token);
-        var items = await MapAuthoritativeMessagesAsync(window.Messages, token);
+        var items = await MapAuthoritativeMessagesAsync(window.Messages, token, compactSenders);
         var nextCursorId = window.HasMore && window.Messages.Count > 0 ? ToSeq(window.Messages[^1].Id) : null;
         var nextCursorSeq = window.NextCursorSeq.HasValue ? ToSeq(window.NextCursorSeq.Value) : null;
         var scannedThroughSeq = ToSeq(window.ScannedThroughSeq);
@@ -238,7 +238,7 @@ public partial class MessageAppService
         return new ExtraPagedResultDto<MessageFastDto>(items.Count, items, extra);
     }
 
-    private async Task<List<MessageFastDto>> MapAuthoritativeMessagesAsync(List<Message> messages, CancellationToken token)
+    private async Task<List<MessageFastDto>> MapAuthoritativeMessagesAsync(List<Message> messages, CancellationToken token, bool compactSenders)
     {
         if (messages.Count == 0) return [];
         var visibleIds = messages.Where(x => !x.IsRollbacked && !x.RollbackTime.HasValue).Select(x => x.Id).ToList();
@@ -293,7 +293,7 @@ public partial class MessageAppService
             }
         }
 
-        return authoritative.Select(item =>
+        return (compactSenders ? CompactSenderSources(authoritative) : authoritative).Select(item =>
         {
             var dto = MapToMessage(item);
             if (item.IsRollbacked || item.RollbackTime.HasValue)

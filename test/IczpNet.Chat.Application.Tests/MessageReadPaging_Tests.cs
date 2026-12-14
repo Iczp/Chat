@@ -149,19 +149,34 @@ public class MessageReadPaging_Tests
         var senderA = new IczpNet.Chat.SessionUnits.Dtos.SessionUnitMemberSenderDto { Id = Guid.NewGuid(), OwnerId = 11 };
         var senderB = new IczpNet.Chat.SessionUnits.Dtos.SessionUnitMemberSenderDto { Id = Guid.NewGuid(), OwnerId = 22 };
         var ids = new List<long> { 101, 102, 103, 104, 105 };
+        var sources = ids.ToDictionary(id => id, id => new MessageCacheItem
+        {
+            Id = id,
+            SenderSessionUnit = new IczpNet.Chat.SessionUnits.SessionUnitSenderInfo { Id = id % 2 == 0 ? senderA.Id : senderB.Id },
+            QuoteMessage = new MessageQuoteCacheItem
+            {
+                SenderSessionUnit = new IczpNet.Chat.SessionUnits.SessionUnitSenderInfo { Id = senderA.Id }
+            }
+        });
+        var mappedSenders = 0;
         reader.Manager.GetLatestAsync(reader.Unit, 100, 21).Returns(_ => ids.ToList());
         reader.Manager.GetHistoryAsync(reader.Unit, 2000, 21).Returns(_ => ids.ToList());
         reader.Manager.GetOrAddManyCacheAsync(Arg.Any<IEnumerable<long>>(),
                 Arg.Any<Func<DistributedCacheEntryOptions>>(), Arg.Any<bool?>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
             .Returns(call => call.Arg<IEnumerable<long>>().Select(id =>
-                new KeyValuePair<MessageCacheKey, MessageCacheItem>(new MessageCacheKey(id), new MessageCacheItem { Id = id })).ToArray());
-        // Five messages, only two distinct senders — the shared instances mimic the hydrated cache page.
+                new KeyValuePair<MessageCacheKey, MessageCacheItem>(new MessageCacheKey(id), sources[id])).ToArray());
         var mapper = Substitute.For<IObjectMapper>();
         mapper.Map<MessageCacheItem, MessageFastDto>(Arg.Any<MessageCacheItem>())
             .Returns(call =>
             {
-                var id = call.Arg<MessageCacheItem>().Id;
-                return new MessageFastDto { Id = id, SenderSessionUnit = id % 2 == 0 ? senderA : senderB };
+                var source = call.Arg<MessageCacheItem>();
+                Assert.Null(source.QuoteMessage.SenderSessionUnit);
+                if (source.SenderSessionUnit != null) mappedSenders++;
+                return new MessageFastDto
+                {
+                    Id = source.Id,
+                    SenderSessionUnit = source.SenderSessionUnit == null ? null : source.Id % 2 == 0 ? senderA : senderB
+                };
             });
         reader.Service.LazyServiceProvider.LazyGetService<IObjectMapper>(Arg.Any<Func<IServiceProvider, object>>()).Returns(mapper);
 
@@ -175,6 +190,12 @@ public class MessageReadPaging_Tests
                 SessionUnitId = reader.Unit.Id, MinMessageId = 100, MaxResultCount = 20, CompactSenders = true
             });
 
+        Assert.Equal(2, mappedSenders);
+        Assert.All(sources.Values, source =>
+        {
+            Assert.NotNull(source.SenderSessionUnit);
+            Assert.NotNull(source.QuoteMessage.SenderSessionUnit);
+        });
         Assert.Equal(5, result.Items.Count);
         Assert.All(result.Items, x => Assert.Null(x.SenderSessionUnit));
         var senders = Assert.IsType<Dictionary<string, IczpNet.Chat.SessionUnits.Dtos.SessionUnitMemberSenderDto>>(

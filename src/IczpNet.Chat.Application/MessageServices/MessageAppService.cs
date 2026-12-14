@@ -450,7 +450,7 @@ public partial class MessageAppService(
 
         var cacheItems = messages.Select(x => x.Value).ToList();
 
-        var items = await MapToMessagesAsync(cacheItems);
+        var items = await MapToMessagesAsync(input.CompactSenders ? CompactSenderSources(cacheItems) : cacheItems);
 
         // 不统计真实数量，防止全表扫描
         var totalCount = input.IsRealTotalCount == true
@@ -543,7 +543,9 @@ public partial class MessageAppService(
             // A lower bound; HasMore and NextCursorId drive pagination without a large-table COUNT.
         }
 
-        var items = await MapToMessageFasterAsync(messageIdList);
+        var items = input.CompactSenders
+            ? await MapCompactMessagesAsync(messageIdList)
+            : await MapToMessageFasterAsync(messageIdList);
 
         object extra = input.CompactSenders
             ? new
@@ -598,7 +600,9 @@ public partial class MessageAppService(
             // A lower bound; HasMore and NextCursorId drive pagination without a large-table COUNT.
         }
 
-        var items = await MapToMessageFasterAsync(messageIdList);
+        var items = input.CompactSenders
+            ? await MapCompactMessagesAsync(messageIdList)
+            : await MapToMessageFasterAsync(messageIdList);
 
         object extra = input.CompactSenders
             ? new
@@ -657,6 +661,42 @@ public partial class MessageAppService(
             }
         }
         return senders;
+    }
+
+    // Keep one snapshot per unit before Mapperly expands nested owner/role data.
+    // Prefer message rows over quotes so FillFriendshipAsync sees each main sender.
+    private static List<MessageCacheItem> CompactSenderSources(List<MessageCacheItem> rows)
+    {
+        var seen = new HashSet<Guid>();
+        var result = new List<MessageCacheItem>(rows.Count);
+        foreach (var row in rows)
+        {
+            var sender = row.SenderSessionUnit;
+            if (sender == null || seen.Add(sender.Id))
+            {
+                result.Add(row);
+                continue;
+            }
+            result.Add((MessageCacheItem)row.CloneWithoutSender());
+        }
+        for (var i = 0; i < result.Count; i++)
+        {
+            var row = result[i];
+            var quoted = row.QuoteMessage?.SenderSessionUnit;
+            if (quoted == null || (!(row.IsRollbacked || row.RollbackTime.HasValue) && seen.Add(quoted.Id)))
+                continue;
+
+            var copy = row.ToSlimRedisCopy();
+            copy.SenderSessionUnit = row.SenderSessionUnit;
+            result[i] = copy;
+        }
+        return result;
+    }
+
+    private async Task<List<MessageFastDto>> MapCompactMessagesAsync(List<long> ids)
+    {
+        var messages = await MessageManager.GetOrAddManyCacheAsync(ids);
+        return CompactSenderSources(messages.Select(x => x.Value).ToList()).Select(MapToMessage).ToList();
     }
 
     protected virtual async Task<List<MessageFastDto>> MapToMessageFasterAsync(List<long> messageIdList)
