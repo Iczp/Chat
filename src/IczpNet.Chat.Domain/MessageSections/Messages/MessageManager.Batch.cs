@@ -69,6 +69,18 @@ public partial class MessageManager
 
         if (predecessor != null)
         {
+            var releasedEarly = false;
+            void ReleaseNextBatch()
+            {
+                if (releasedEarly) return;
+                releasedEarly = true;
+                lock (BatchGate)
+                {
+                    if (Tails[key] == batch) Tails.Remove(key);
+                }
+                batch.Released.TrySetResult();
+            }
+
             // Keep accepting requests for the next transaction while this session's
             // previous writer is busy. A failed predecessor must not poison the queue.
             try
@@ -76,7 +88,8 @@ public partial class MessageManager
                 await predecessor;
                 var waitPredecessorMs = (long)Stopwatch.GetElapsedTime(batch.CreatedTimestamp).TotalMilliseconds;
                 lock (BatchGate) batch.Sealed = true;
-                await PersistMessagesAsync(sessionId, batch.Items, uow, batchId: batch.BatchId, waitPredecessorMs: waitPredecessorMs);
+                await PersistMessagesAsync(sessionId, batch.Items, uow, batchId: batch.BatchId,
+                    waitPredecessorMs: waitPredecessorMs, releasePredecessor: ReleaseNextBatch);
                 batch.Completion.SetResult();
             }
             catch (Exception ex)
@@ -85,18 +98,15 @@ public partial class MessageManager
             }
             finally
             {
-                lock (BatchGate)
-                {
-                    if (Tails[key] == batch) Tails.Remove(key);
-                }
-                batch.Released.SetResult();
+                ReleaseNextBatch();
             }
         }
         await batch.Completion.Task;
     }
 
     private async Task PersistMessagesAsync(Guid sessionId, List<PendingMessage> items,
-        IUnitOfWork ownedUnit, bool cleanupOnRollback = false, string batchId = null, long waitPredecessorMs = 0)
+        IUnitOfWork ownedUnit, bool cleanupOnRollback = false, string batchId = null, long waitPredecessorMs = 0,
+        Action releasePredecessor = null)
     {
         batchId ??= Guid.NewGuid().ToString("N")[..8];
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(items.Select(x => x.Cancellation).ToArray());
@@ -120,12 +130,20 @@ public partial class MessageManager
             var wm = await HotMessageWindowStore.GetWatermarkAsync(sessionId, token);
             if (!wm.Exists || (wm.MaxSeq - wm.FlushedSeq) <= 10_000)
             {
-                await PersistMessagesHotWindowAsync(sessionId, items, ownedUnit, batchId, waitPredecessorMs, timer, token);
+                await PersistMessagesHotWindowAsync(sessionId, items, ownedUnit, batchId, waitPredecessorMs, timer, token, releasePredecessor);
                 return;
             }
             Logger.LogWarning("Hot window backpressure triggered for session {SessionId} (MaxSeq={MaxSeq}, FlushedSeq={FlushedSeq}); falling back to sync SQL.",
                 sessionId, wm.MaxSeq, wm.FlushedSeq);
         }
+        using var fallbackSqlUow = UnitOfWorkManager.Current?.Options.IsTransactional == true
+            ? null
+            : UnitOfWorkManager.Begin(requiresNew: true, isTransactional: true);
+        if (fallbackSqlUow != null)
+        {
+            fallbackSqlUow.Items[PublishDistributedEventForMessageCreatedLocalEventHandler.DeferOutboxFlushItemKey] = true;
+        }
+        var effectiveSqlUnit = fallbackSqlUow ?? ownedUnit;
         if (string.Equals(Config?.MessageIdMode, "RedisWatermark", StringComparison.OrdinalIgnoreCase) &&
             items.Any(x => x.Message.Id <= 0))
         {
@@ -193,6 +211,8 @@ public partial class MessageManager
         token.ThrowIfCancellationRequested();
         foreach (var item in items) RegisterRollbackCleanup(item.Message, sessionId);
         var beforeComplete = timer.ElapsedMilliseconds;
+        if (fallbackSqlUow != null)
+            await fallbackSqlUow.CompleteAsync(token);
         if (ownedUnit != null)
             await ownedUnit.CompleteAsync(token);
         var completed = timer.ElapsedMilliseconds;
@@ -248,7 +268,8 @@ public partial class MessageManager
         string batchId,
         long waitPredecessorMs,
         Stopwatch timer,
-        CancellationToken token)
+        CancellationToken token,
+        Action releasePredecessor = null)
     {
         var cacheInputs = items.Select(x =>
         {
@@ -304,14 +325,37 @@ public partial class MessageManager
         }
 
         await MessageStreamIngestor.PublishBatchAsync(sessionId, envelopes, token);
+
+        // 权威序号与持久化流均已确认落盘，立刻唤醒下一批并发请求，避免后置缓存刷新形成队头阻塞
+        releasePredecessor?.Invoke();
+
         if (ownedUnit != null) await ownedUnit.CompleteAsync(token);
 
         var last = items[^1].Message;
         try
         {
             var cacheToken = ownedUnit == null ? token : CancellationToken.None;
-            await Task.WhenAll(items.Select(x => SetCacheInternalAsync(x.Message, x.Sender, x.Snapshot, null, null, false, cacheToken, ReferenceEquals(x.Message, last))));
-            await Task.WhenAll(items.Select(x => SessionUnitCacheManager.UpdateLastMessageAsync(x.Sender, x.Message)));
+            var cacheEntries = new List<KeyValuePair<MessageCacheKey, MessageCacheItem>>(committedItems.Count);
+            for (var i = 0; i < committedItems.Count; i++)
+            {
+                var item = committedItems[i];
+                item.Content ??= items[i].Message.GetContentDto();
+                cacheEntries.Add(new KeyValuePair<MessageCacheKey, MessageCacheItem>(
+                    new MessageCacheKey(item.Id),
+                    item.ToSlimRedisCopy()));
+            }
+
+            var senderLatest = items
+                .Where(x => x.Sender != null)
+                .GroupBy(x => x.Sender.Id)
+                .Select(g => g.Last())
+                .ToList();
+
+            await Task.WhenAll(
+                MessageCache.SetManyAsync(cacheEntries, CacheOptions, hideErrors: null, considerUow: false, token: cacheToken),
+                SessionMaxMessageIdCache.SetAsync(new SessionMaxMessageIdCacheKey(sessionId),
+                    new SessionMaxMessageIdCacheItem { MaxMessageId = last.Id }, hideErrors: null, token: cacheToken),
+                Task.WhenAll(senderLatest.Select(x => SessionUnitCacheManager.UpdateLastMessageAsync(x.Sender, x.Message))));
         }
         catch (Exception ex) when (ownedUnit != null)
         {

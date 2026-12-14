@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -60,8 +61,17 @@ public sealed class RabbitMqMessageStreamIngestor(
     ILogger<RabbitMqMessageStreamIngestor> logger)
     : IMessageStreamIngestor, ISingletonDependency, IAsyncDisposable
 {
+    private sealed class PartitionSlot
+    {
+        public readonly SemaphoreSlim Gate = new(1, 1);
+        public IChannel Channel;
+        public bool Declared;
+    }
+
     private readonly SemaphoreSlim _connectGate = new(1, 1);
-    private readonly bool[] _declaredPartitions = new bool[Math.Max(1, messageOptions.Value.StreamPartitionCount)];
+    private readonly PartitionSlot[] _slots = System.Linq.Enumerable.Range(0, Math.Max(1, messageOptions.Value.StreamPartitionCount))
+        .Select(_ => new PartitionSlot())
+        .ToArray();
     private IConnection _connection;
 
     public int PartitionCount => Math.Max(1, messageOptions.Value.StreamPartitionCount);
@@ -121,42 +131,73 @@ public sealed class RabbitMqMessageStreamIngestor(
 
         var partition = GetPartition(sessionId);
         var streamName = GetStreamName(partition);
-        var conn = await GetConnectionAsync(cancellationToken);
-
-        await using var channel = await conn.CreateChannelAsync(
-            new CreateChannelOptions(publisherConfirmationsEnabled: true, publisherConfirmationTrackingEnabled: true),
-            cancellationToken);
-
-        if (!_declaredPartitions[partition])
-        {
-            await channel.QueueDeclareAsync(
-                queue: streamName,
-                durable: true,
-                exclusive: false,
-                autoDelete: false,
-                arguments: new Dictionary<string, object>
-                {
-                    ["x-queue-type"] = "stream",
-                    ["x-max-age"] = "1D"
-                },
-                cancellationToken: cancellationToken);
-            _declaredPartitions[partition] = true;
-        }
-
+        var slot = _slots[partition];
         var props = new BasicProperties
         {
             DeliveryMode = DeliveryModes.Persistent,
             ContentType = "application/json"
         };
-
         var payloadBytes = JsonSerializer.SerializeToUtf8Bytes(envelopes);
-        await channel.BasicPublishAsync(
-            exchange: string.Empty,
-            routingKey: streamName,
-            mandatory: true,
-            basicProperties: props,
-            body: payloadBytes,
-            cancellationToken: cancellationToken);
+
+        await slot.Gate.WaitAsync(cancellationToken);
+        try
+        {
+            for (var attempt = 1; attempt <= 2; attempt++)
+            {
+                if (slot.Channel is not { IsOpen: true })
+                {
+                    if (slot.Channel != null)
+                    {
+                        await slot.Channel.DisposeAsync();
+                        slot.Channel = null;
+                    }
+                    var conn = await GetConnectionAsync(cancellationToken);
+                    slot.Channel = await conn.CreateChannelAsync(
+                        new CreateChannelOptions(publisherConfirmationsEnabled: true, publisherConfirmationTrackingEnabled: true),
+                        cancellationToken);
+                }
+
+                try
+                {
+                    if (!slot.Declared)
+                    {
+                        await slot.Channel.QueueDeclareAsync(
+                            queue: streamName,
+                            durable: true,
+                            exclusive: false,
+                            autoDelete: false,
+                            arguments: new Dictionary<string, object>
+                            {
+                                ["x-queue-type"] = "stream",
+                                ["x-max-age"] = "1D"
+                            },
+                            cancellationToken: cancellationToken);
+                        slot.Declared = true;
+                    }
+
+                    await slot.Channel.BasicPublishAsync(
+                        exchange: string.Empty,
+                        routingKey: streamName,
+                        mandatory: true,
+                        basicProperties: props,
+                        body: payloadBytes,
+                        cancellationToken: cancellationToken);
+                    break;
+                }
+                catch when (attempt == 1)
+                {
+                    if (slot.Channel != null)
+                    {
+                        await slot.Channel.DisposeAsync();
+                        slot.Channel = null;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            slot.Gate.Release();
+        }
 
         logger.LogDebug("Published {Count} hot stream envelopes to {Stream} for session {SessionId}",
             envelopes.Count, streamName, sessionId);
@@ -164,6 +205,15 @@ public sealed class RabbitMqMessageStreamIngestor(
 
     public async ValueTask DisposeAsync()
     {
+        foreach (var slot in _slots)
+        {
+            if (slot.Channel != null)
+            {
+                await slot.Channel.DisposeAsync();
+                slot.Channel = null;
+            }
+            slot.Gate.Dispose();
+        }
         if (_connection != null)
         {
             await _connection.DisposeAsync();

@@ -18,6 +18,12 @@ public readonly record struct SessionSeqWatermark(
 
 public interface IHotMessageWindowStore
 {
+    Task<(long Id, long SessionSeq)?> TryGetByClientMessageIdAsync(
+        Guid sessionId,
+        Guid? senderSessionUnitId,
+        string clientMessageId,
+        CancellationToken cancellationToken = default);
+
     Task<SessionSeqWatermark> GetWatermarkAsync(Guid sessionId, CancellationToken cancellationToken = default);
 
     Task<IReadOnlyList<MessageCacheItem>> CommitHotBatchAsync(
@@ -124,6 +130,23 @@ if #ARGV >= 4 then
     redis.call('HPEXPIRE', KEYS[2], ARGV[3], 'FIELDS', #ARGV - 3, unpack(ARGV, 4))
 end
 return 1";
+
+    public async Task<(long Id, long SessionSeq)?> TryGetByClientMessageIdAsync(
+        Guid sessionId,
+        Guid? senderSessionUnitId,
+        string clientMessageId,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(clientMessageId)) return null;
+        var val = await Database.HashGetAsync(ClientDedupKey(sessionId), $"{senderSessionUnitId}:{clientMessageId}");
+        if (val.IsNull) return null;
+        var parts = val.ToString().Split(':');
+        if (parts.Length == 2 && long.TryParse(parts[0], out var id) && long.TryParse(parts[1], out var seq))
+        {
+            return (id, seq);
+        }
+        return null;
+    }
 
     public async Task<SessionSeqWatermark> GetWatermarkAsync(Guid sessionId, CancellationToken cancellationToken = default)
     {

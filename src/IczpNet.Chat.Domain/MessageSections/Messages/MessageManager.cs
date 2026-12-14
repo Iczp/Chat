@@ -402,9 +402,26 @@ public partial class MessageManager(
             if (handle == null) throw new Volo.Abp.UserFriendlyException("Message is being processed. Retry with the same ClientMessageId.");
         }
 
+        var preferAsyncHotWindow = Config?.EnableAsyncHotWindow == true &&
+            string.Equals(Config.MessageIdMode, "RedisWatermark", StringComparison.OrdinalIgnoreCase);
+
+        if (preferAsyncHotWindow && senderSessionUnit.SessionId.HasValue)
+        {
+            var hit = await HotMessageWindowStore.TryGetByClientMessageIdAsync(
+                senderSessionUnit.SessionId.Value, senderSessionUnit.Id, clientMessageId, cancellationToken);
+            if (hit.HasValue)
+            {
+                var replayed = new Message(senderSessionUnit);
+                replayed.SetId(hit.Value.Id);
+                replayed.SetSessionSeq(hit.Value.SessionSeq);
+                replayed.ClientMessageId = clientMessageId;
+                return replayed;
+            }
+        }
+
         try
         {
-            using var uow = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: true);
+            using var uow = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: !preferAsyncHotWindow);
             var existing = await Repository.FindAsync(x => x.SenderSessionUnitId == senderSessionUnit.Id &&
                 x.ClientMessageId == clientMessageId, cancellationToken: cancellationToken);
             var message = existing ?? await CreateMessageCoreAsync(senderSessionUnit, action, clientMessageId,
