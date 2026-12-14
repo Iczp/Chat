@@ -103,4 +103,35 @@ public class MessageIdempotency_Tests
         await repository.DidNotReceiveWithAnyArgs().InsertAsync(default, default, default);
         await handle.Received(1).DisposeAsync();
     }
+
+    [Fact]
+    public async Task DisableSendPreLock_skips_distributed_lock_and_returns_existing_message()
+    {
+        var constructor = typeof(MessageManager).GetConstructors().Single();
+        var arguments = constructor.GetParameters().Select(x => Substitute.For([x.ParameterType], [])).ToArray();
+        var optionsParamIndex = Array.FindIndex(constructor.GetParameters(), p => p.ParameterType == typeof(Microsoft.Extensions.Options.IOptions<IczpNet.Chat.Options.MessageOptions>));
+        arguments[optionsParamIndex] = Microsoft.Extensions.Options.Options.Create(new IczpNet.Chat.Options.MessageOptions { DisableSendPreLock = true });
+
+        var manager = (MessageManager)constructor.Invoke(arguments);
+        var repository = (IMessageRepository)arguments.Single(x => x is IMessageRepository);
+        var unitsOfWork = (IUnitOfWorkManager)arguments.Single(x => x is IUnitOfWorkManager);
+        var uow = Substitute.For<IUnitOfWork>();
+        unitsOfWork.Begin(Arg.Any<AbpUnitOfWorkOptions>(), true).Returns(uow);
+        var unit = new SessionUnitCacheItem { Id = Guid.NewGuid(), OwnerId = 1, SessionId = Guid.NewGuid() };
+        var existing = new Message(unit) { ClientMessageId = "fast-client-id" };
+        repository.FindAsync(Arg.Any<Expression<Func<Message, bool>>>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(existing);
+
+        var lazy = Substitute.For<IAbpLazyServiceProvider>();
+        lazy.LazyGetRequiredService<ICancellationTokenProvider>().Returns(Substitute.For<ICancellationTokenProvider>());
+        var distributedLock = Substitute.For<IAbpDistributedLock>();
+        lazy.LazyGetRequiredService<IAbpDistributedLock>().Returns(distributedLock);
+        manager.LazyServiceProvider = lazy;
+
+        var result = await manager.CreateMessageAsync(unit,
+            _ => throw new InvalidOperationException("Existing client id must not create content."), "fast-client-id");
+
+        Assert.Same(existing, result);
+        await distributedLock.DidNotReceiveWithAnyArgs().TryAcquireAsync(default, default, default);
+    }
 }

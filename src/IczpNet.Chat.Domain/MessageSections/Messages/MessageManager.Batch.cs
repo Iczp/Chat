@@ -17,6 +17,8 @@ public partial class MessageManager
 
     private sealed class MessageBatch
     {
+        public string BatchId { get; } = Guid.NewGuid().ToString("N")[..8];
+        public long CreatedTimestamp { get; } = Stopwatch.GetTimestamp();
         public List<PendingMessage> Items { get; } = [];
         public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Released { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -51,8 +53,9 @@ public partial class MessageManager
             try
             {
                 await predecessor;
+                var waitPredecessorMs = (long)Stopwatch.GetElapsedTime(batch.CreatedTimestamp).TotalMilliseconds;
                 lock (BatchGate) batch.Sealed = true;
-                await PersistMessagesAsync(sessionId, batch.Items, uow);
+                await PersistMessagesAsync(sessionId, batch.Items, uow, batchId: batch.BatchId, waitPredecessorMs: waitPredecessorMs);
                 batch.Completion.SetResult();
             }
             catch (Exception ex)
@@ -72,8 +75,9 @@ public partial class MessageManager
     }
 
     private async Task PersistMessagesAsync(Guid sessionId, List<PendingMessage> items,
-        IUnitOfWork ownedUnit, bool cleanupOnRollback = false)
+        IUnitOfWork ownedUnit, bool cleanupOnRollback = false, string batchId = null, long waitPredecessorMs = 0)
     {
+        batchId ??= Guid.NewGuid().ToString("N")[..8];
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(items.Select(x => x.Cancellation).ToArray());
         var token = cancellation.Token;
         var timer = Stopwatch.StartNew();
@@ -149,8 +153,10 @@ public partial class MessageManager
                 inserted - beforeInsert, bound - inserted, cached - updated, updated - bound);
         }
         else
-            Logger.LogInformation("MessageBatch FirstId={First} LastId={Last} Count={Count} SequenceMs={Sequence} InsertMs={Insert} UpdatesMs={Updates} CacheMs={Cache} CompleteMs={Complete} SequenceToCommittedCallbackMs={LockWindow} TotalMs={Total}",
-                first.Message.Id, last.Id, items.Count, allocated, inserted - beforeInsert,
-                updated - inserted, cached - updated, timer.ElapsedMilliseconds - cached, committed - allocated, timer.ElapsedMilliseconds);
+            Logger.LogInformation(
+                "MessageBatch BatchId={BatchId} Host={Host} FirstId={First} LastId={Last} Count={Count} WaitPredecessorMs={WaitPredecessorMs} SequenceMs={Sequence} InsertMs={Insert} AttachmentsMs={Attachments} UpdatesMs={Updates} CacheMs={Cache} CompleteMs={Complete} SequenceToCommittedCallbackMs={LockWindow} TotalMs={Total}",
+                batchId, Environment.MachineName, first.Message.Id, last.Id, items.Count, waitPredecessorMs, allocated,
+                inserted - beforeInsert, bound - inserted, updated - bound, cached - updated,
+                timer.ElapsedMilliseconds - cached, committed - allocated, timer.ElapsedMilliseconds);
     }
 }

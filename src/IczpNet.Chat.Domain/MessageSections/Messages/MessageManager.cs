@@ -387,15 +387,19 @@ public partial class MessageManager(
             var requiredFeature = callSummary != null ? IczpNet.Chat.Licenses.LicenseConsts.Features.Call : null;
             await licenseQuota.EnsureMessageSendAllowedAsync(senderSessionUnit, requiredFeature);
         }
-        var digest = System.Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-            System.Text.Encoding.UTF8.GetBytes(clientMessageId)));
-        var lockName = $"Chat:Send:{senderSessionUnit.Id}:{digest}";
         var cancellationToken = cancellationTokenProvider.Token;
-        var distributedLock = LazyServiceProvider.LazyGetRequiredService<Volo.Abp.DistributedLocking.IAbpDistributedLock>();
-        if (distributedLock is Volo.Abp.DistributedLocking.NullAbpDistributedLock)
-            throw new InvalidOperationException("Chat message sending requires a distributed lock provider.");
-        await using var handle = await distributedLock.TryAcquireAsync(lockName, TimeSpan.FromSeconds(10), cancellationToken);
-        if (handle == null) throw new Volo.Abp.UserFriendlyException("Message is being processed. Retry with the same ClientMessageId.");
+        Volo.Abp.DistributedLocking.IAbpDistributedLockHandle handle = null;
+        if (Config?.DisableSendPreLock != true)
+        {
+            var digest = System.Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                System.Text.Encoding.UTF8.GetBytes(clientMessageId)));
+            var lockName = $"Chat:Send:{senderSessionUnit.Id}:{digest}";
+            var distributedLock = LazyServiceProvider.LazyGetRequiredService<Volo.Abp.DistributedLocking.IAbpDistributedLock>();
+            if (distributedLock is Volo.Abp.DistributedLocking.NullAbpDistributedLock)
+                throw new InvalidOperationException("Chat message sending requires a distributed lock provider.");
+            handle = await distributedLock.TryAcquireAsync(lockName, TimeSpan.FromSeconds(10), cancellationToken);
+            if (handle == null) throw new Volo.Abp.UserFriendlyException("Message is being processed. Retry with the same ClientMessageId.");
+        }
 
         try
         {
@@ -425,6 +429,13 @@ public partial class MessageManager(
 
             await read.CompleteAsync(cancellationToken);
             return committed;
+        }
+        finally
+        {
+            if (handle != null)
+            {
+                await handle.DisposeAsync();
+            }
         }
     }
 
@@ -517,7 +528,7 @@ public partial class MessageManager(
             //SessionKey = "",
 
         };
-        if (Config.UseSnowflakeMessageId)
+        if (Config?.UseSnowflakeMessageId == true)
         {
             var messageId = MessageIdGenerator.NextId();
             message.SetId(messageId);
