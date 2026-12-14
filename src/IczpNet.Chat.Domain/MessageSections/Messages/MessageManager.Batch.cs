@@ -255,7 +255,7 @@ public partial class MessageManager
             var dto = ObjectMapper.Map<Message, MessageCacheItem>(x.Message);
             if (x.Snapshot != null && dto.SenderSessionUnit == null)
             {
-                dto.SenderSessionUnit = ObjectMapper.Map<SessionUnitSenderInfo, SessionUnitSenderInfo>(x.Snapshot);
+                dto.SenderSessionUnit = x.Snapshot;
             }
             return dto;
         }).ToList();
