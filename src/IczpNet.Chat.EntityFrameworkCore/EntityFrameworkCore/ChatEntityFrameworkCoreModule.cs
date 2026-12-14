@@ -33,6 +33,10 @@ public class ChatEntityFrameworkCoreModule : AbpModule
     public override void ConfigureServices(ServiceConfigurationContext context)
     {
         var configuration = context.Services.GetConfiguration();
+        if (configuration.GetValue<bool>("MessageOptions:UseSnowflakeMessageId"))
+        {
+            ChatDbProperties.UseSnowflakeMessageId = true;
+        }
         var durableReports = configuration.GetValue<bool>("MessageReport:DurableFactsEnabled");
         var durableAi = configuration.GetValue<bool>("AiRunDispatcher:DurableDispatchEnabled");
         var durableRealtime = configuration.GetValue<bool>("MessageOptions:DurableRealtimeDispatchEnabled");
