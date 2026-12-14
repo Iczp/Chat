@@ -154,12 +154,18 @@ public partial class MessageManager
         var updated = timer.ElapsedMilliseconds;
         token.ThrowIfCancellationRequested();
         foreach (var item in items) RegisterRollbackCleanup(item.Message, sessionId);
-        await Task.WhenAll(items.Select(x => SetCacheInternalAsync(x.Message, x.Sender, x.Snapshot, null,
-            cleanupOnRollback ? false : null, false, token, ReferenceEquals(x.Message, last))));
-        await Task.WhenAll(items.Select(x => SessionUnitCacheManager.UpdateLastMessageAsync(x.Sender, x.Message)));
+        if (ownedUnit != null)
+        {
+            await ownedUnit.CompleteAsync(token);
+            SchedulePostCommitCacheUpdates(items, last, cleanupOnRollback);
+        }
+        else
+        {
+            await Task.WhenAll(items.Select(x => SetCacheInternalAsync(x.Message, x.Sender, x.Snapshot, null,
+                cleanupOnRollback ? false : null, false, token, ReferenceEquals(x.Message, last))));
+            await Task.WhenAll(items.Select(x => SessionUnitCacheManager.UpdateLastMessageAsync(x.Sender, x.Message)));
+        }
         var cached = timer.ElapsedMilliseconds;
-        token.ThrowIfCancellationRequested();
-        if (ownedUnit != null) await ownedUnit.CompleteAsync(token);
 
         if (items.Count == 1)
         {
@@ -178,5 +184,24 @@ public partial class MessageManager
                 batchId, Environment.MachineName, first.Message.Id, last.Id, items.Count, waitPredecessorMs, allocated,
                 inserted - beforeInsert, bound - inserted, updated - bound, cached - updated,
                 timer.ElapsedMilliseconds - cached, committed - allocated, timer.ElapsedMilliseconds);
+    }
+
+    private void SchedulePostCommitCacheUpdates(List<PendingMessage> items, Message last, bool cleanupOnRollback)
+    {
+        var snapshotItems = items.ToArray();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.WhenAll(snapshotItems.Select(x => SetCacheInternalAsync(x.Message, x.Sender, x.Snapshot, null,
+                    cleanupOnRollback ? false : null, false, CancellationToken.None, ReferenceEquals(x.Message, last))));
+                await Task.WhenAll(snapshotItems.Select(x => SessionUnitCacheManager.UpdateLastMessageAsync(x.Sender, x.Message)));
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning(ex, "Post-commit cache update failed for session {SessionId} (LastMessageId={LastId}).",
+                    last.SessionId, last.Id);
+            }
+        });
     }
 }
