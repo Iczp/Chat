@@ -934,6 +934,14 @@ public static class ChatDbContextModelCreatingExtensions
             b.HasKey(x => x.Id);
             b.Property(x => x.Id).HasMaxLength(128);
         });
+
+        builder.Entity<SnowflakeNodeLease>(b =>
+        {
+            b.ToTable(ChatDbProperties.DbTablePrefix + nameof(SnowflakeNodeLease), ChatDbProperties.DbSchema);
+            b.HasKey(x => x.WorkerId);
+            b.Property(x => x.WorkerId).ValueGeneratedNever();
+            b.Property(x => x.OwnerInstance).HasMaxLength(128);
+        });
     }
 
     public static void ConfigureEnums(this EntityTypeBuilder b)
