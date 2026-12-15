@@ -30,6 +30,26 @@ public class RedisWatermarkAndHotWindow_Tests : ChatDomainTestBase
         => new(watermarkRepo) { LazyServiceProvider = CreateLazy(redis, prefix) };
 
     [Fact]
+    public void Restore_preserves_text_identity_and_quote()
+    {
+        var id = Guid.NewGuid();
+        var env = new HotStreamMessageEnvelope
+        {
+            SessionId = Guid.NewGuid(), SenderSessionUnitId = Guid.NewGuid(), SenderId = 12,
+            MessageId = 258613456789012481, SessionSeq = 4, ClientMessageId = "retry",
+            ShortId = "abc", MessageType = IczpNet.Chat.Enums.MessageTypes.Text, QuoteMessageId = 123, QuotePath = "/123",
+            ContentJson = System.Text.Json.JsonSerializer.Serialize(new IczpNet.Chat.MessageSections.Templates.TextContent(id) { Text = "恢复" }),
+            StoredContentJson = "{\"text\":\"恢复\"}"
+        };
+        var result = Message.RestoreHotMessage(env);
+        Assert.Equal(env.StoredContentJson, result.ContentJson);
+        Assert.Equal("恢复", Assert.Single(result.TextContentList).Text);
+        Assert.Equal(id, Assert.Single(result.TextContentList).Id);
+        Assert.Equal(123L, result.QuoteMessageId);
+        Assert.Equal(1L, result.QuoteDepth);
+    }
+
+    [Fact]
     public async Task Watermark_allocator_recovers_after_redis_flush_and_maintains_strict_monotonic_ids()
     {
         var conn = Environment.GetEnvironmentVariable("CHAT_REVIEW_REDIS");
@@ -120,6 +140,13 @@ public class RedisWatermarkAndHotWindow_Tests : ChatDomainTestBase
         Assert.True(afterRollback[5L].IsRollbacked);
 
         await store.AdvanceFlushedSeqAsync(sessionId, flushedSeq: 5L, lastMessageId: committed[0].Id);
+        var projected = Guid.NewGuid();
+        await store.ProjectAsync(projected, [new MessageCacheItem { Id = 258613456789012482, SessionSeq = 7 }], 5, default);
+        await store.ProjectAsync(projected, [new MessageCacheItem { Id = 258613456789012481, SessionSeq = 6 }], 5, default);
+        var projectedHead = await store.GetWatermarkAsync(projected);
+        Assert.Equal(258613456789012482L, projectedHead.LastMessageId);
+        Assert.Equal(7L, projectedHead.MaxSeq);
+        Assert.Equal(2, (await store.GetHotRangeAsync(projected, 6, 7)).Count);
         var wm2 = await store.GetWatermarkAsync(sessionId);
         Assert.Equal(5L, wm2.FlushedSeq);
 

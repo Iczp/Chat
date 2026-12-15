@@ -24,6 +24,8 @@ public interface IHotMessageWindowStore
         string clientMessageId,
         CancellationToken cancellationToken = default);
 
+    Task ProjectAsync(Guid sessionId, IReadOnlyList<MessageCacheItem> items, long flushed, CancellationToken token);
+
     Task<SessionSeqWatermark> GetWatermarkAsync(Guid sessionId, CancellationToken cancellationToken = default);
 
     Task<IReadOnlyList<MessageCacheItem>> CommitHotBatchAsync(
@@ -73,6 +75,41 @@ public class RedisHotMessageWindowStore(
     public RedisKey ClientDedupKey(Guid sessionId) => $"{MessagesPrefix}ClientDedup:{sessionId}";
     public RedisKey HotByIdKey(long messageId) => $"{MessagesPrefix}HotById:{messageId}";
 
+    // Projection only. Never allocate a second ID or rely on cache presence for idempotency.
+    private const string ProjectLua = @"
+local flushed = math.max(tonumber(redis.call('HGET',KEYS[1],'FlushedSeq')) or 0, tonumber(ARGV[1]))
+local head = tonumber(redis.call('HGET',KEYS[1],'MaxSeq')) or 0
+redis.call('HSET',KEYS[1],'FlushedSeq',flushed)
+redis.call('HSET',KEYS[1],'Journaled',1)
+for i=2,#ARGV,3 do
+    local seq = tonumber(ARGV[i])
+    if seq > flushed then
+        redis.call('HSETNX',KEYS[2],ARGV[i],ARGV[i+2])
+        redis.call('SET',KEYS[2+(i+1)/3],ARGV[i+2],'EX',86400,'NX')
+    end
+    if seq > head then
+        head = seq
+        redis.call('HSET',KEYS[1],'MaxSeq',ARGV[i])
+        redis.call('HSET',KEYS[1],'LastMessageId',ARGV[i+1])
+    end
+end
+return 1";
+
+    public async Task ProjectAsync(Guid sessionId, IReadOnlyList<MessageCacheItem> items, long flushed, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var args = new List<RedisValue> { flushed };
+        var keys = new List<RedisKey> { SeqMetaKey(sessionId), SeqWindowKey(sessionId) };
+        foreach (var item in items)
+        {
+            keys.Add(HotByIdKey(item.Id));
+            args.Add(item.SessionSeq);
+            args.Add(item.Id);
+            args.Add(JsonSerializer.Serialize(item));
+        }
+        await Database.ScriptEvaluateAsync(ProjectLua, keys.ToArray(), args.ToArray());
+    }
+
     private const string CommitSeqWindowLua = @"
 -- KEYS[1] = SeqMeta:{sessionId}
 -- KEYS[2] = SeqWindow:{sessionId}
@@ -104,7 +141,10 @@ if #pairsDedup > 0 then
     redis.call('HPEXPIRE', KEYS[3], ARGV[1], 'FIELDS', #dedupFields, unpack(dedupFields))
 end
 if tonumber(ARGV[2]) > 0 then
-    redis.call('HSET', KEYS[1], 'LastMessageId', ARGV[2])
+    local lastSeq = tonumber(ARGV[#ARGV-3])
+    if lastSeq >= (tonumber(redis.call('HGET', KEYS[1], 'MaxSeq')) or 0) then
+        redis.call('HSET', KEYS[1], 'LastMessageId', ARGV[2])
+    end
 end
 return 1";
 
@@ -122,12 +162,17 @@ if nextFlushed > cur then
 end
 if tonumber(ARGV[2]) > 0 then
     local curMax = tonumber(redis.call('HGET', KEYS[1], 'MaxSeq')) or 0
-    if nextFlushed >= curMax then
+    if nextFlushed >= curMax and nextFlushed >= cur then
+        redis.call('HSET', KEYS[1], 'MaxSeq', ARGV[1])
         redis.call('HSET', KEYS[1], 'LastMessageId', ARGV[2])
     end
 end
 if #ARGV >= 4 then
-    redis.call('HPEXPIRE', KEYS[2], ARGV[3], 'FIELDS', #ARGV - 3, unpack(ARGV, 4))
+    if redis.call('HEXISTS',KEYS[1],'Journaled') == 1 then
+        redis.call('HDEL', KEYS[2], unpack(ARGV, 4))
+    else
+        redis.call('HPEXPIRE', KEYS[2], ARGV[3], 'FIELDS', #ARGV - 3, unpack(ARGV, 4))
+    end
 end
 return 1";
 
@@ -339,7 +384,7 @@ return 1";
         cancellationToken.ThrowIfCancellationRequested();
         var args = new List<RedisValue> { flushedSeq, lastMessageId, FlushedFieldTtlMs };
         // Mark the flushed range for 24h field-level TTL expiration.
-        var startExpire = Math.Max(1, flushedSeq - 200);
+        var startExpire = Math.Max(1, flushedSeq - 499);
         for (var s = startExpire; s <= flushedSeq; s++)
         {
             args.Add(s);

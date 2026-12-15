@@ -4,6 +4,8 @@ using IczpNet.Chat.SessionUnits;
 using System;
 using System.ComponentModel.DataAnnotations.Schema;
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("IczpNet.Chat.Domain.Tests")]
+
 namespace IczpNet.Chat.MessageSections.Messages;
 
 public partial class Message
@@ -12,6 +14,52 @@ public partial class Message
     public const int ForwardPathMaxLength = 1000;
     public const string Delimiter = "/";
     protected Message() : base() { }
+
+    internal static Message RestoreHotMessage(HotStreamMessageEnvelope env)
+    {
+        if (env.Operation != "Insert" || env.SenderSessionUnitId == null || env.MessageId <= 0 ||
+            env.SessionSeq <= 0 || env.IsPrivate && !env.ReceiverSessionUnitId.HasValue)
+            throw new InvalidOperationException("Incomplete message envelope.");
+        var msg = new Message(new SessionUnitCacheItem
+        {
+            Id = env.SenderSessionUnitId.Value, SessionId = env.SessionId,
+            OwnerId = env.SenderId ?? throw new InvalidOperationException("Missing sender."),
+            DestinationId = env.ReceiverId, OwnerObjectType = env.SenderType
+        }, env.CreatorId)
+        {
+            ReceiverType = env.ReceiverType, CreationTime = env.CreationTime,
+            ClientMessageId = env.ClientMessageId, QuoteMessageId = env.QuoteMessageId,
+            QuotePath = env.QuotePath, QuoteDepth = env.QuotePath?.Split('/', StringSplitOptions.RemoveEmptyEntries).Length ?? 0
+        };
+        msg.SetId(env.MessageId);
+        msg.SetSessionSeq(env.SessionSeq);
+        msg.SetShortId(env.ShortId);
+        msg.SetMessageType(env.MessageType);
+        msg.SetContentJson(env.StoredContentJson ?? env.ContentJson ??
+            throw new InvalidOperationException("Missing message body."));
+        if (env.MessageType == IczpNet.Chat.Enums.MessageTypes.Call)
+            msg.SetSize(System.Text.Encoding.UTF8.GetByteCount(msg.ContentJson));
+        else
+        {
+            // Only deserialize the registered entity type, never a type name from a delivery.
+            var type = IczpNet.Chat.Attributes.ContentTypeAttribute.GetPropertyInfo(env.MessageType)
+                .PropertyType.GetGenericArguments()[0];
+            var entity = System.Text.Json.JsonSerializer.Deserialize(env.ContentJson, type) as IContentEntity
+                ?? throw new InvalidOperationException("Invalid message content.");
+            if (entity.Id == Guid.Empty)
+            {
+                using var body = System.Text.Json.JsonDocument.Parse(env.ContentJson);
+                entity.SetId(body.RootElement.GetProperty("Id").GetGuid());
+            }
+            entity.SetOwnerId(env.SenderId);
+            msg.SetMessageContent(entity);
+        }
+        if (env.IsPrivate) msg.SetPrivateMessage(env.ReceiverSessionUnitId.Value);
+        if (env.IsRemindAll) msg.SetRemindAll();
+        if (env.ReminderIds.Count > 0) msg.SetReminder(env.ReminderIds, Enums.ReminderTypes.Normal);
+        if (env.FollowerIds.Count > 0) msg.SetFollowerIds(env.FollowerIds);
+        return msg;
+    }
 
     internal Message(SessionUnitCacheItem sessionUnit, Guid? creatorId) : this(sessionUnit)
     {

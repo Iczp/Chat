@@ -39,161 +39,186 @@ public sealed class HotMessageDbFlusherWorker(
             return;
         }
 
-        logger.LogInformation("HotMessageDbFlusherWorker starting across {Partitions} RabbitMQ stream partitions.",
-            streamIngestor.PartitionCount);
+        await Task.WhenAll(Enumerable.Range(0, streamIngestor.PartitionCount)
+            .Select(p => ConsumePartitionAsync(p, stoppingToken)).Append(RecoverJournalAsync(stoppingToken)));
+    }
 
-        while (!stoppingToken.IsCancellationRequested)
+    private async Task RecoverJournalAsync(CancellationToken token)
+    {
+        long cursor = 0;
+        while (!token.IsCancellationRequested)
         {
             try
             {
-                var conn = await streamIngestor.GetConnectionAsync(stoppingToken);
-                var channels = new List<IChannel>(streamIngestor.PartitionCount);
-                for (var p = 0; p < streamIngestor.PartitionCount; p++)
+                using var scope = serviceScopeFactory.CreateScope();
+                var services = scope.ServiceProvider;
+                using var read = services.GetRequiredService<IUnitOfWorkManager>().Begin(requiresNew: true, isTransactional: false);
+                var sessions = await services.GetRequiredService<IPendingMessageRepository>().ListSessionsAsync(cursor, token);
+                await read.CompleteAsync(token);
+                foreach (var id in sessions.Select(x => x.SessionId).Distinct())
                 {
-                    var partition = p;
-                    var streamName = streamIngestor.GetStreamName(partition);
-                    var channel = await conn.CreateChannelAsync(cancellationToken: stoppingToken);
-                    await channel.QueueDeclareAsync(
-                        queue: streamName,
-                        durable: true,
-                        exclusive: false,
-                        autoDelete: false,
-                        arguments: new Dictionary<string, object>
-                        {
-                            ["x-queue-type"] = "stream",
-                            ["x-max-age"] = "1D"
-                        },
-                        cancellationToken: stoppingToken);
-                    await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: 64, global: false, cancellationToken: stoppingToken);
-
-                    var consumer = new AsyncEventingBasicConsumer(channel);
-                    consumer.ReceivedAsync += async (_, ea) =>
+                    try
                     {
-                        try
-                        {
-                            var envelopes = JsonSerializer.Deserialize<List<HotStreamMessageEnvelope>>(ea.Body.Span) ?? [];
-                            if (envelopes.Count > 0)
-                            {
-                                await FlushEnvelopesAsync(envelopes, stoppingToken);
-                            }
-                            await channel.BasicAckAsync(ea.DeliveryTag, multiple: false, cancellationToken: stoppingToken);
-                        }
-                        catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
-                        {
-                            logger.LogError(ex, "HotMessageDbFlusherWorker failed processing delivery on stream {Stream}; requeuing.", streamName);
-                            await channel.BasicNackAsync(ea.DeliveryTag, multiple: false, requeue: true, cancellationToken: stoppingToken);
-                        }
-                    };
-
-                    await channel.BasicConsumeAsync(
-                        queue: streamName,
-                        autoAck: false,
-                        consumerTag: $"flusher-p{partition}-{Environment.MachineName}",
-                        noLocal: false,
-                        exclusive: false,
-                        arguments: new Dictionary<string, object> { ["x-stream-offset"] = "next" },
-                        consumer: consumer,
-                        cancellationToken: stoppingToken);
-
-                    channels.Add(channel);
+                        await FlushAsync(id, null, token);
+                    }
+                    catch (Exception ex) when (!token.IsCancellationRequested)
+                    {
+                        logger.LogError(ex, "Journal flush failed for session {SessionId}; retained for retry.", id);
+                    }
                 }
-
-                await Task.Delay(Timeout.Infinite, stoppingToken);
+                cursor = sessions.Count == 256 ? sessions.Max(x => x.Id) : 0;
             }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            catch (Exception ex) when (!token.IsCancellationRequested)
             {
-                break;
+                logger.LogError(ex, "Journal recovery failed; retrying.");
             }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "HotMessageDbFlusherWorker connection loop interrupted; retrying in 3s.");
-                await Task.Delay(TimeSpan.FromSeconds(3), stoppingToken);
-            }
+            await Task.Delay(cursor == 0 ? 1000 : 50, token);
         }
     }
 
-    internal async Task FlushEnvelopesAsync(List<HotStreamMessageEnvelope> envelopes, CancellationToken cancellationToken)
+    private async Task ConsumePartitionAsync(int partition, CancellationToken token)
     {
-        foreach (var group in envelopes.Where(x => x.Operation == "Insert").GroupBy(x => x.SessionId))
+        var stream = streamIngestor.GetStreamName(partition);
+        while (!token.IsCancellationRequested)
         {
-            var sessionId = group.Key;
-            var batch = group.OrderBy(x => x.SessionSeq).ToList();
-            var maxSeq = batch[^1].SessionSeq;
-            var lastId = batch[^1].MessageId;
-
-            using var scope = serviceScopeFactory.CreateScope();
-            var uowManager = scope.ServiceProvider.GetRequiredService<IUnitOfWorkManager>();
-            var messageRepo = scope.ServiceProvider.GetRequiredService<IMessageRepository>();
-            var sessionRepo = scope.ServiceProvider.GetRequiredService<ISessionRepository>();
-            var settingRepo = scope.ServiceProvider.GetRequiredService<ISessionUnitSettingRepository>();
-
-            using (var uow = uowManager.Begin(requiresNew: true, isTransactional: true))
+            try
             {
-                uow.Items[PublishDistributedEventForMessageCreatedLocalEventHandler.DeferOutboxFlushItemKey] = true;
-
-                var existingIds = (await messageRepo.GetListAsync(
-                    x => x.SessionId == sessionId && batch.Select(b => b.MessageId).Contains(x.Id),
-                    includeDetails: false,
-                    cancellationToken: cancellationToken))
-                    .Select(x => x.Id)
-                    .ToHashSet();
-
-                var toInsert = new List<Message>(batch.Count);
-                foreach (var env in batch)
+                using var scope = serviceScopeFactory.CreateScope();
+                var services = scope.ServiceProvider;
+                var mutex = services.GetRequiredService<Volo.Abp.DistributedLocking.IAbpDistributedLock>();
+                if (mutex is Volo.Abp.DistributedLocking.NullAbpDistributedLock)
+                    throw new InvalidOperationException("Stream replay requires a distributed lock.");
+                await using var lease = await mutex.TryAcquireAsync("Chat:Stream:" + stream, TimeSpan.Zero, token);
+                if (lease == null)
                 {
-                    if (existingIds.Contains(env.MessageId)) continue;
-
-                    var msg = new Message(new SessionUnitCacheItem
-                    {
-                        Id = env.SenderSessionUnitId ?? Guid.Empty,
-                        SessionId = sessionId,
-                        OwnerId = env.SenderId ?? 0,
-                        DestinationId = env.ReceiverId
-                    }, env.CreatorId)
-                    {
-                        CreationTime = env.CreationTime,
-                        ClientMessageId = env.ClientMessageId,
-                    };
-                    msg.SetId(env.MessageId);
-                    msg.SetSessionSeq(env.SessionSeq);
-                    msg.SetShortId(env.ShortId);
-                    msg.SetMessageType(env.MessageType);
-                    if (env.IsPrivate && env.ReceiverSessionUnitId.HasValue)
-                    {
-                        msg.SetPrivateMessage(env.ReceiverSessionUnitId.Value);
-                    }
-                    if (env.IsRemindAll)
-                    {
-                        msg.SetRemindAll();
-                    }
-                    if (env.ReminderIds.Count > 0)
-                    {
-                        msg.SetReminder(env.ReminderIds, Enums.ReminderTypes.Normal);
-                    }
-                    if (env.FollowerIds.Count > 0)
-                    {
-                        msg.SetFollowerIds(env.FollowerIds);
-                    }
-                    toInsert.Add(msg);
+                    await Task.Delay(3000, token);
+                    continue;
                 }
 
-                if (toInsert.Count > 0)
+                long? start;
+                using (var read = services.GetRequiredService<IUnitOfWorkManager>().Begin(requiresNew: true, isTransactional: false))
                 {
-                    await messageRepo.InsertManyAsync(toInsert, autoSave: true, cancellationToken: cancellationToken);
-                    await sessionRepo.AdvanceLastMessageStateAsync(sessionId, maxSeq, lastId, cancellationToken);
-                    await settingRepo.UpdateLastSendsAsync(
-                        batch.Where(x => x.SenderSessionUnitId.HasValue)
-                            .GroupBy(x => x.SenderSessionUnitId!.Value)
-                            .Select(g => g.MaxBy(x => x.SessionSeq)!)
-                            .Select(x => (x.SenderSessionUnitId!.Value, sessionId, x.MessageId, x.SessionSeq, x.CreationTime))
-                            .ToList(),
-                        cancellationToken);
+                    start = await services.GetRequiredService<IPendingMessageRepository>().ReadOffsetAsync(stream, token);
+                    await read.CompleteAsync(token);
                 }
+                var conn = await streamIngestor.GetConnectionAsync(token);
+                await using var channel = await conn.CreateChannelAsync(cancellationToken: token);
+                await channel.QueueDeclareAsync(stream, true, false, false,
+                    new Dictionary<string, object> { ["x-queue-type"] = "stream", ["x-max-age"] = "1D" },
+                    cancellationToken: token);
+                await channel.BasicQosAsync(0, 1, false, token);
+                var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                channel.ChannelShutdownAsync += (_, _) => { stopped.TrySetResult(); return Task.CompletedTask; };
+                var consumer = new AsyncEventingBasicConsumer(channel);
+                consumer.UnregisteredAsync += (_, _) => { stopped.TrySetResult(); return Task.CompletedTask; };
+                consumer.ReceivedAsync += async (_, ea) =>
+                {
+                    try
+                    {
+                        var offset = Convert.ToInt64(ea.BasicProperties.Headers["x-stream-offset"]);
+                        var batch = JsonSerializer.Deserialize<List<HotStreamMessageEnvelope>>(ea.Body.Span);
+                        if (batch == null || batch.Count == 0 || batch.Any(x => x.Operation != "Insert"))
+                            throw new InvalidOperationException("Invalid stream batch.");
+                        foreach (var group in batch.GroupBy(x => x.SessionId))
+                            await FlushAsync(group.Key, group.ToList(), token);
 
-                await uow.CompleteAsync(cancellationToken);
+                        // Checkpoint only after SQL commit. A crash here replays an idempotent batch.
+                        using var checkpoint = serviceScopeFactory.CreateScope();
+                        var sp = checkpoint.ServiceProvider;
+                        using var save = sp.GetRequiredService<IUnitOfWorkManager>().Begin(requiresNew: true, isTransactional: true);
+                        await sp.GetRequiredService<IPendingMessageRepository>().SaveOffsetAsync(stream, offset, token);
+                        await save.CompleteAsync(token);
+                        await channel.BasicAckAsync(ea.DeliveryTag, false, token);
+                    }
+                    catch (Exception ex)
+                    {
+                        stopped.TrySetException(ex);
+                    }
+                };
+                await channel.BasicConsumeAsync(stream, false, $"flusher-p{partition}-{Environment.MachineName}",
+                    false, false, new Dictionary<string, object> { ["x-stream-offset"] = (object)start ?? "first" },
+                    consumer, token);
+                await stopped.Task.WaitAsync(token);
             }
-
-            await hotWindowStore.AdvanceFlushedSeqAsync(sessionId, maxSeq, lastId, cancellationToken);
+            catch (Exception ex) when (!token.IsCancellationRequested)
+            {
+                logger.LogError(ex, "Stream {Stream} stopped. Resuming from SQL checkpoint.", stream);
+            }
+            await Task.Delay(3000, token);
         }
+    }
+
+    private async Task FlushAsync(Guid sessionId, List<HotStreamMessageEnvelope> delivery, CancellationToken token)
+    {
+        using var scope = serviceScopeFactory.CreateScope();
+        var sp = scope.ServiceProvider;
+        using var tenant = sp.GetRequiredService<Volo.Abp.MultiTenancy.ICurrentTenant>().Change(delivery?.First().TenantId);
+        using var uow = sp.GetRequiredService<IUnitOfWorkManager>().Begin(requiresNew: true, isTransactional: true);
+        uow.Items[PublishDistributedEventForMessageCreatedLocalEventHandler.DeferOutboxFlushItemKey] = true;
+        var pending = sp.GetRequiredService<IPendingMessageRepository>();
+        var head = await pending.LockAsync(sessionId, token);
+        var (through, lastId) = await DrainLockedAsync(sessionId, head, delivery, pending,
+            sp.GetRequiredService<IMessageRepository>(), sp.GetRequiredService<ISessionRepository>(),
+            sp.GetRequiredService<ISessionUnitSettingRepository>(), sp.GetRequiredService<Volo.Abp.MultiTenancy.ICurrentTenant>(), token);
+        await uow.CompleteAsync(token);
+        if (through > head.Flushed)
+            await hotWindowStore.AdvanceFlushedSeqAsync(sessionId, through, lastId, token);
+    }
+
+    internal static async Task<(long Through, long LastId)> DrainLockedAsync(
+        Guid sessionId, (long Flushed, long Max, long LastId) head, List<HotStreamMessageEnvelope> delivery,
+        IPendingMessageRepository pending, IMessageRepository repo, ISessionRepository sessionRepo,
+        ISessionUnitSettingRepository settingRepo, Volo.Abp.MultiTenancy.ICurrentTenant currentTenant, CancellationToken token)
+    {
+        var legacy = delivery != null && !delivery[0].Journaled;
+        var batch = legacy ? delivery.OrderBy(x => x.SessionSeq).ToList()
+            : (await pending.ReadAsync(sessionId, token))
+                .Select(x => JsonSerializer.Deserialize<HotStreamMessageEnvelope>(x.Payload)).ToList();
+        if (batch.Count == 0)
+        {
+            return (head.Flushed, 0);
+        }
+        using var actor = currentTenant.Change(batch[0].TenantId);
+        if (batch.Any(x => x.TenantId != batch[0].TenantId || x.SessionId != sessionId))
+            throw new InvalidOperationException("Mixed stream scope.");
+        var ids = batch.Select(b => b.MessageId).ToArray();
+        var existing = (await repo.GetListAsync(x => x.SessionId == sessionId && ids.Contains(x.Id),
+            includeDetails: false, cancellationToken: token)).ToDictionary(x => x.Id);
+        var inserts = new List<Message>();
+        var through = head.Flushed;
+        var lastId = 0L;
+        foreach (var env in batch)
+        {
+            if (env.SessionSeq > through + 1)
+                throw new InvalidOperationException("Missing predecessor; refusing to advance the SQL watermark.");
+            if (existing.TryGetValue(env.MessageId, out var saved))
+            {
+                if (saved.SessionSeq != env.SessionSeq || saved.ClientMessageId != env.ClientMessageId)
+                    throw new InvalidOperationException("Message identity collision.");
+            }
+            else
+            {
+                inserts.Add(Message.RestoreHotMessage(env));
+            }
+            if (env.SessionSeq > through)
+            {
+                through = env.SessionSeq;
+                lastId = env.MessageId;
+            }
+        }
+        if (inserts.Count > 0)
+        {
+            await repo.InsertManyAsync(inserts, autoSave: true, cancellationToken: token);
+            foreach (var msg in inserts.Where(x => !string.IsNullOrWhiteSpace(x.QuotePath)))
+                await repo.IncrementQuoteCountAsync(msg.QuotePath.Split('/').Where(x => long.TryParse(x, out _)).Select(long.Parse).ToList());
+            await settingRepo.UpdateLastSendsAsync(inserts.GroupBy(x => x.SenderSessionUnitId.Value)
+                .Select(g => g.MaxBy(x => x.SessionSeq))
+                .Select(x => (x.SenderSessionUnitId.Value, sessionId, x.Id, x.SessionSeq, x.CreationTime))
+                .ToList(), token);
+        }
+        if (through > head.Flushed && await sessionRepo.AdvanceLastMessageStateAsync(sessionId, through, lastId, token) != 1)
+            throw new InvalidOperationException("Failed to advance message watermark.");
+        if (!legacy) await pending.RemoveAsync(sessionId, through, token);
+        return (through, lastId);
     }
 }
