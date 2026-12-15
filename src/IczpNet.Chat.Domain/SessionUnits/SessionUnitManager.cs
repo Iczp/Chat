@@ -660,9 +660,16 @@ public class SessionUnitManager(
             Assert.If(entity.SessionId != messageSessionId.Value, $"Not in same session,messageId:{messageId}");
         }
 
-        if (entity.Setting.ReadMessageId > lastMessageId ||
-            (!isForce && entity.Setting.ReadMessageId == lastMessageId))
+        if ((entity.Setting.ReadMessageId > lastMessageId ||
+            (!isForce && entity.Setting.ReadMessageId == lastMessageId)) &&
+            entity.PublicBadge == 0 &&
+            entity.PrivateBadge == 0)
             return entity;
+
+        if (entity.Setting.ReadMessageId.HasValue && entity.Setting.ReadMessageId.Value > lastMessageId)
+        {
+            lastMessageId = entity.Setting.ReadMessageId.Value;
+        }
 
         var counter = new SessionUnitCounterInfo()
         {
