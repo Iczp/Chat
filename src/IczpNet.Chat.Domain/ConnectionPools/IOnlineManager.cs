@@ -269,4 +269,46 @@ public interface IOnlineManager //: IConnectionPoolManager
     /// <param name="ownerIds"></param>
     /// <returns></returns>
     Task<Dictionary<long, IEnumerable<string>>> GetOnlineFriendsConnectionIdsAsync(List<long> ownerIds);
+
+    /// <summary>
+    /// 原子检查并占用在线用户与设备槽位（自动剔除超时僵尸连接）
+    /// </summary>
+    Task<OnlineSlotAdmissionResult> TryAcquireOnlineSlotAsync(
+        Guid userId,
+        string connectionId,
+        int maxOnlineUsers,
+        int maxDevicesPerUser,
+        int maxOnlineConnections,
+        int leaseSeconds,
+        bool isAdmin,
+        CancellationToken token = default);
+
+    /// <summary>
+    /// 续期在线用户与设备槽位租约
+    /// </summary>
+    Task RenewOnlineSlotAsync(Guid userId, string connectionId, int leaseSeconds, CancellationToken token = default);
+
+    /// <summary>
+    /// 释放指定连接的在线槽位
+    /// </summary>
+    Task ReleaseOnlineSlotAsync(Guid userId, string connectionId, CancellationToken token = default);
+
+    /// <summary>
+    /// 清理过期成员后，获取当前去重在线用户数与在线连接数
+    /// </summary>
+    Task<(long OnlineUsers, long OnlineConnections)> GetOnlineCountsAsync(CancellationToken token = default);
+
+    /// <summary>
+    /// 清理 Redis ZSet 中已过期的在线用户、连接与设备残留记录
+    /// </summary>
+    Task<long> CleanupExpiredOnlineSlotsAsync(CancellationToken token = default);
+}
+
+public class OnlineSlotAdmissionResult
+{
+    public bool Allowed { get; set; }
+
+    public long CurrentOnlineUsers { get; set; }
+
+    public string CodeTag { get; set; }
 }

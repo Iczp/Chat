@@ -60,6 +60,7 @@ public class ChatBackgroundWorkerModule : AbpModule
             return;
 
         await context.AddBackgroundWorkerAsync<IczpNet.Chat.Licenses.LicenseMonitorWorker>();
+        await context.AddBackgroundWorkerAsync<IczpNet.Chat.ConnectionPools.OnlineCleanupWorker>();
 
         if (context.ServiceProvider.GetRequiredService<IConfiguration>()
             .GetValue<bool>("MessageOptions:DurableDeveloperDispatchEnabled"))

@@ -117,6 +117,91 @@ public class OnlineManager : RedisService, IOnlineManager//, IHostedService
     /// <returns></returns>
     private RedisKey AllHostZsetKey() => $"{Prefix}AllHosts";
 
+    private RedisKey ActiveUsersZsetKey() => $"{Prefix}ActiveUsers";
+    private RedisKey ActiveConnsZsetKey() => $"{Prefix}ActiveConns";
+    private RedisKey UserActiveDevicesZsetKey(string userIdStr) => $"{Prefix}UserActiveDevices:{userIdStr}";
+
+    /// <summary>
+    /// 100% compatible with Redis 3.2+ (ZREMRANGEBYSCORE, ZSCORE, ZCARD, ZADD, PEXPIRE).
+    /// Atomically purges expired zombie connections, enforces MaxOnlineUsers (deduplicated by UserId),
+    /// MaxDevicesPerUser, MaxOnlineConnections, and Admin escape bypass.
+    /// </summary>
+    public const string OnlineAdmissionLuaScript = @"
+-- KEYS[1] = ActiveUsers ZSet (member: userId, score: expireAtMs)
+-- KEYS[2] = UserActiveDevices:{userId} ZSet (member: connectionId, score: expireAtMs)
+-- KEYS[3] = ActiveConns ZSet (member: connectionId, score: expireAtMs)
+-- ARGV[1] = userId
+-- ARGV[2] = connectionId
+-- ARGV[3] = nowMs
+-- ARGV[4] = expireAtMs
+-- ARGV[5] = maxOnlineUsers
+-- ARGV[6] = maxDevicesPerUser
+-- ARGV[7] = maxOnlineConnections
+-- ARGV[8] = isAdmin ('1' or '0')
+
+local nowMs = tonumber(ARGV[3])
+local expireMs = tonumber(ARGV[4])
+local ttlMs = expireMs - nowMs + 10000
+
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', nowMs)
+redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', nowMs)
+redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', nowMs)
+
+if ARGV[8] == '1' then
+    return {1, redis.call('ZCARD', KEYS[1]), 'ADMIN_BYPASS'}
+end
+
+local maxConns = tonumber(ARGV[7])
+local connAlready = redis.call('ZSCORE', KEYS[3], ARGV[2])
+if (not connAlready) and (maxConns >= 0) and (redis.call('ZCARD', KEYS[3]) >= maxConns) then
+    return {0, redis.call('ZCARD', KEYS[1]), 'MAX_CONNECTIONS'}
+end
+
+local userScore = redis.call('ZSCORE', KEYS[1], ARGV[1])
+if userScore then
+    local maxDevices = tonumber(ARGV[6])
+    local devExists = redis.call('ZSCORE', KEYS[2], ARGV[2])
+    if (not devExists) and (maxDevices > 0) and (redis.call('ZCARD', KEYS[2]) >= maxDevices) then
+        return {0, redis.call('ZCARD', KEYS[1]), 'MAX_DEVICES'}
+    end
+    redis.call('ZADD', KEYS[1], expireMs, ARGV[1])
+    redis.call('ZADD', KEYS[2], expireMs, ARGV[2])
+    redis.call('ZADD', KEYS[3], expireMs, ARGV[2])
+    redis.call('PEXPIRE', KEYS[2], ttlMs)
+    return {1, redis.call('ZCARD', KEYS[1]), 'RENEWED'}
+end
+
+local currentOnline = redis.call('ZCARD', KEYS[1])
+local maxOnline = tonumber(ARGV[5])
+if (maxOnline >= 0) and (currentOnline >= maxOnline) then
+    return {0, currentOnline, 'MAX_USERS'}
+end
+
+redis.call('ZADD', KEYS[1], expireMs, ARGV[1])
+redis.call('ZADD', KEYS[2], expireMs, ARGV[2])
+redis.call('ZADD', KEYS[3], expireMs, ARGV[2])
+redis.call('PEXPIRE', KEYS[2], ttlMs)
+return {1, currentOnline + 1, 'OK'}
+";
+
+    public const string OnlineReleaseLuaScript = @"
+-- KEYS[1] = ActiveUsers ZSet
+-- KEYS[2] = UserActiveDevices:{userId} ZSet
+-- KEYS[3] = ActiveConns ZSet
+-- ARGV[1] = userId
+-- ARGV[2] = connectionId
+-- ARGV[3] = nowMs
+
+redis.call('ZREM', KEYS[2], ARGV[2])
+redis.call('ZREM', KEYS[3], ARGV[2])
+redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', tonumber(ARGV[3]))
+if redis.call('ZCARD', KEYS[2]) == 0 then
+    redis.call('ZREM', KEYS[1], ARGV[1])
+    redis.call('DEL', KEYS[2])
+end
+return 1
+";
+
     private void HashSetConn(IBatch batch, ConnectionPoolCacheItem connectionPool)
     {
         var connKey = ConnHashKey(connectionPool.ConnectionId);
@@ -414,11 +499,9 @@ public class OnlineManager : RedisService, IOnlineManager//, IHostedService
 
         if (connectionPool.UserId.HasValue)
         {
-            var licenseQuota = LazyServiceProvider?.LazyGetService<IczpNet.Chat.Licenses.ILicenseQuotaManager>();
-            if (licenseQuota != null)
-            {
-                await licenseQuota.RenewOnlineSlotAsync(connectionPool.UserId.Value, connectionId, token);
-            }
+            var licenseOpts = LazyServiceProvider?.LazyGetService<IOptions<IczpNet.Chat.Options.LicenseOptions>>();
+            var leaseSeconds = Math.Max(15, licenseOpts?.Value?.OnlineLeaseSeconds ?? IczpNet.Chat.Licenses.LicenseConsts.DefaultOnlineLeaseSeconds);
+            await RenewOnlineSlotAsync(connectionPool.UserId.Value, connectionId, leaseSeconds, token);
         }
 
         // App
@@ -521,6 +604,11 @@ public class OnlineManager : RedisService, IOnlineManager//, IHostedService
 
         // Delete conn hash
         _ = batch.KeyDeleteAsync(ConnHashKey(connectionId));
+
+        if (connectionPool.UserId.HasValue)
+        {
+            await ReleaseOnlineSlotAsync(connectionPool.UserId.Value, connectionId, token);
+        }
     }
 
     private void RemoveDevice(IBatch batch, string connectionId, List<long> ownerIds)
@@ -1030,5 +1118,118 @@ return 1";
         }
 
         return await GetConnectionIdsByOwnersAsync(friendIds);
+    }
+
+    public virtual async Task<OnlineSlotAdmissionResult> TryAcquireOnlineSlotAsync(
+        Guid userId,
+        string connectionId,
+        int maxOnlineUsers,
+        int maxDevicesPerUser,
+        int maxOnlineConnections,
+        int leaseSeconds,
+        bool isAdmin,
+        CancellationToken token = default)
+    {
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var effectiveLease = Math.Max(15, leaseSeconds);
+        var expireMs = nowMs + effectiveLease * 1000L;
+        var userStr = userId.ToString("N");
+
+        var res = (RedisResult[])await Database.ScriptEvaluateAsync(
+            OnlineAdmissionLuaScript,
+            [ActiveUsersZsetKey(), UserActiveDevicesZsetKey(userStr), ActiveConnsZsetKey()],
+            [
+                userStr,
+                connectionId,
+                nowMs,
+                expireMs,
+                maxOnlineUsers,
+                maxDevicesPerUser,
+                maxOnlineConnections,
+                isAdmin ? "1" : "0"
+            ]);
+
+        return new OnlineSlotAdmissionResult
+        {
+            Allowed = (int)res[0] == 1,
+            CurrentOnlineUsers = (long)res[1],
+            CodeTag = (string)res[2]
+        };
+    }
+
+    public virtual Task RenewOnlineSlotAsync(Guid userId, string connectionId, int leaseSeconds, CancellationToken token = default)
+    {
+        if (string.IsNullOrWhiteSpace(connectionId))
+        {
+            return Task.CompletedTask;
+        }
+
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var effectiveLease = Math.Max(15, leaseSeconds);
+        var expireMs = nowMs + effectiveLease * 1000L;
+        var userStr = userId.ToString("N");
+
+        var batch = Database.CreateBatch();
+        _ = batch.SortedSetAddAsync(ActiveUsersZsetKey(), userStr, expireMs);
+        _ = batch.SortedSetAddAsync(UserActiveDevicesZsetKey(userStr), connectionId, expireMs);
+        _ = batch.SortedSetAddAsync(ActiveConnsZsetKey(), connectionId, expireMs);
+        _ = batch.KeyExpireAsync(UserActiveDevicesZsetKey(userStr), TimeSpan.FromSeconds(effectiveLease + 10));
+        batch.Execute();
+        return Task.CompletedTask;
+    }
+
+    public virtual async Task ReleaseOnlineSlotAsync(Guid userId, string connectionId, CancellationToken token = default)
+    {
+        if (string.IsNullOrWhiteSpace(connectionId))
+        {
+            return;
+        }
+
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var userStr = userId.ToString("N");
+
+        await Database.ScriptEvaluateAsync(
+            OnlineReleaseLuaScript,
+            [ActiveUsersZsetKey(), UserActiveDevicesZsetKey(userStr), ActiveConnsZsetKey()],
+            [userStr, connectionId, nowMs]);
+    }
+
+    public virtual async Task<(long OnlineUsers, long OnlineConnections)> GetOnlineCountsAsync(CancellationToken token = default)
+    {
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        await Database.SortedSetRemoveRangeByScoreAsync(ActiveUsersZsetKey(), double.NegativeInfinity, nowMs);
+        await Database.SortedSetRemoveRangeByScoreAsync(ActiveConnsZsetKey(), double.NegativeInfinity, nowMs);
+
+        var onlineUsers = await Database.SortedSetLengthAsync(ActiveUsersZsetKey());
+        var onlineConns = await Database.SortedSetLengthAsync(ActiveConnsZsetKey());
+        return (onlineUsers, onlineConns);
+    }
+
+    public virtual async Task<long> CleanupExpiredOnlineSlotsAsync(CancellationToken token = default)
+    {
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var usersKey = ActiveUsersZsetKey();
+        var connsKey = ActiveConnsZsetKey();
+
+        // 1. 找出已过期的用户，先清理各自设备集合再从 ActiveUsers 剔除
+        var expiredUsers = await Database.SortedSetRangeByScoreAsync(usersKey, double.NegativeInfinity, nowMs);
+        if (expiredUsers.Length > 0)
+        {
+            var batch = Database.CreateBatch();
+            foreach (var userVal in expiredUsers)
+            {
+                if (!userVal.IsNullOrEmpty)
+                {
+                    var devKey = UserActiveDevicesZsetKey(userVal.ToString());
+                    _ = batch.SortedSetRemoveRangeByScoreAsync(devKey, double.NegativeInfinity, nowMs);
+                }
+            }
+            batch.Execute();
+        }
+
+        var removedUsers = await Database.SortedSetRemoveRangeByScoreAsync(usersKey, double.NegativeInfinity, nowMs);
+        var removedConns = await Database.SortedSetRemoveRangeByScoreAsync(connsKey, double.NegativeInfinity, nowMs);
+
+        return removedUsers + removedConns;
     }
 }

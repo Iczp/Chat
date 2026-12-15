@@ -480,6 +480,74 @@ public class LicenseSystem_Tests
         }
     }
 
+    [Fact]
+    public async Task QuotaManager_Delegates_Online_Operations_And_Stats_To_IOnlineManager_When_Redis_Connected()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var stateProvider = Substitute.For<ILicenseStateProvider>();
+        stateProvider.GetSnapshot().Returns(new LicenseEvaluationSnapshot
+        {
+            EnforcementEnabled = true,
+            Status = LicenseStatus.Valid,
+            EvaluatedAt = now,
+            Payload = new LicensePayload
+            {
+                LicenseId = "LIC-DELEGATE-001",
+                Sequence = 1,
+                IssuedAt = now.AddDays(-1),
+                ExpiresAt = now.AddDays(30),
+                Quotas = new LicenseQuotas { MaxUsers = 50, MaxOnlineUsers = 20, MaxDevicesPerUser = 3, MaxOnlineConnections = 60 },
+                Features = [LicenseConsts.Features.Core]
+            }
+        });
+
+        var repo = Substitute.For<IChatObjectRepository>();
+        repo.GetQueryableAsync().Returns(_ => Task.FromResult(new AsyncTestEnumerable<ChatObject>([]).AsQueryable()));
+
+        var currentUser = Substitute.For<ICurrentUser>();
+        currentUser.IsAuthenticated.Returns(true);
+        currentUser.UserName.Returns("user1");
+
+        var mux = Substitute.For<StackExchange.Redis.IConnectionMultiplexer>();
+        mux.IsConnected.Returns(true);
+        var redisDb = Substitute.For<StackExchange.Redis.IDatabase>();
+        mux.GetDatabase(Arg.Any<int>(), Arg.Any<object>()).Returns(redisDb);
+
+        var onlineMgr = Substitute.For<IczpNet.Chat.ConnectionPools.IOnlineManager>();
+        var userId = Guid.NewGuid();
+        onlineMgr.TryAcquireOnlineSlotAsync(userId, "conn-1", 20, 3, 60, 120, false, Arg.Any<CancellationToken>())
+            .Returns(new IczpNet.Chat.ConnectionPools.OnlineSlotAdmissionResult { Allowed = true, CurrentOnlineUsers = 7, CodeTag = "OK" });
+        onlineMgr.GetOnlineCountsAsync(Arg.Any<CancellationToken>()).Returns((7L, 11L));
+
+        var lazy = Substitute.For<IAbpLazyServiceProvider>();
+        lazy.LazyGetService<StackExchange.Redis.IConnectionMultiplexer>().Returns(mux);
+        lazy.LazyGetService<IczpNet.Chat.ConnectionPools.IOnlineManager>().Returns(onlineMgr);
+
+        var quotaMgr = new LicenseQuotaManager(
+            stateProvider,
+            repo,
+            currentUser,
+            Microsoft.Extensions.Options.Options.Create(new LicenseOptions { OnlineLeaseSeconds = 120 }),
+            Microsoft.Extensions.Options.Options.Create(new AbpDistributedCacheOptions { KeyPrefix = "TestChat:" }))
+        {
+            LazyServiceProvider = lazy
+        };
+
+        var admit = await quotaMgr.TryAcquireOnlineSlotAsync(userId, "conn-1", isAdmin: false);
+        Assert.True(admit.Allowed);
+        Assert.Equal(7, admit.CurrentOnlineUsers);
+
+        await quotaMgr.RenewOnlineSlotAsync(userId, "conn-1");
+        await onlineMgr.Received(1).RenewOnlineSlotAsync(userId, "conn-1", 120, Arg.Any<CancellationToken>());
+
+        await quotaMgr.ReleaseOnlineSlotAsync(userId, "conn-1");
+        await onlineMgr.Received(1).ReleaseOnlineSlotAsync(userId, "conn-1", Arg.Any<CancellationToken>());
+
+        var usage = await quotaMgr.GetUsageSnapshotAsync();
+        Assert.Equal(7, usage.CurrentOnlineUsers);
+        Assert.Equal(11, usage.CurrentOnlineConnections);
+    }
+
     private static ChatObject CreateTestChatObject(long id, string name, ChatObjectTypeEnums type, Guid? userId)
     {
         var entity = (ChatObject)Activator.CreateInstance(typeof(ChatObject), nonPublic: true)!;

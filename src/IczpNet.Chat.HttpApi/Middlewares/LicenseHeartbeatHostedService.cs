@@ -1,6 +1,9 @@
+using IczpNet.Chat.ConnectionPools;
 using IczpNet.Chat.Licenses;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using StackExchange.Redis;
 using System;
 using System.Threading;
 using System.Threading.Tasks;
@@ -13,6 +16,7 @@ namespace IczpNet.Chat.Middlewares;
 public sealed class LicenseHeartbeatHostedService(
     ILicenseStateProvider stateProvider,
     ILicenseQuotaManager quotaManager,
+    IServiceProvider serviceProvider,
     ILogger<LicenseHeartbeatHostedService> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -24,6 +28,13 @@ public sealed class LicenseHeartbeatHostedService(
             {
                 quotaManager.InvalidateSeatCache();
                 await stateProvider.RefreshAsync(advanceHighWaterMark: true, stoppingToken);
+
+                var mux = serviceProvider.GetService<IConnectionMultiplexer>();
+                var onlineManager = serviceProvider.GetService<IOnlineManager>();
+                if (mux is { IsConnected: true } && onlineManager != null)
+                {
+                    await onlineManager.CleanupExpiredOnlineSlotsAsync(stoppingToken);
+                }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {

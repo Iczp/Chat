@@ -65,87 +65,6 @@ public interface ILicenseQuotaManager
 
 public class LicenseQuotaManager : DomainService, ILicenseQuotaManager
 {
-    /// <summary>
-    /// 100% compatible with Redis 3.2+ (uses ZREMRANGEBYSCORE, ZSCORE, ZCARD, ZADD, PEXPIRE).
-    /// Atomically purges timed-out zombie connections, enforces MaxOnlineUsers (deduplicated by UserId),
-    /// MaxDevicesPerUser (anti account-sharing), MaxOnlineConnections, and Admin escape bypass.
-    /// </summary>
-    public const string OnlineAdmissionLuaScript = @"
--- KEYS[1] = OnlineUsers ZSet (member: userId, score: expireAtMs)
--- KEYS[2] = UserDevices:{userId} ZSet (member: connectionId, score: expireAtMs)
--- KEYS[3] = OnlineConnections ZSet (member: connectionId, score: expireAtMs)
--- ARGV[1] = userId
--- ARGV[2] = connectionId
--- ARGV[3] = nowMs
--- ARGV[4] = expireAtMs
--- ARGV[5] = maxOnlineUsers
--- ARGV[6] = maxDevicesPerUser
--- ARGV[7] = maxOnlineConnections
--- ARGV[8] = isAdmin ('1' or '0')
-
-local nowMs = tonumber(ARGV[3])
-local expireMs = tonumber(ARGV[4])
-local ttlMs = expireMs - nowMs + 10000
-
-redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', nowMs)
-redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', nowMs)
-redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', nowMs)
-
-if ARGV[8] == '1' then
-    return {1, redis.call('ZCARD', KEYS[1]), 'ADMIN_BYPASS'}
-end
-
-local maxConns = tonumber(ARGV[7])
-local connAlready = redis.call('ZSCORE', KEYS[3], ARGV[2])
-if (not connAlready) and (maxConns >= 0) and (redis.call('ZCARD', KEYS[3]) >= maxConns) then
-    return {0, redis.call('ZCARD', KEYS[1]), 'MAX_CONNECTIONS'}
-end
-
-local userScore = redis.call('ZSCORE', KEYS[1], ARGV[1])
-if userScore then
-    local maxDevices = tonumber(ARGV[6])
-    local devExists = redis.call('ZSCORE', KEYS[2], ARGV[2])
-    if (not devExists) and (maxDevices > 0) and (redis.call('ZCARD', KEYS[2]) >= maxDevices) then
-        return {0, redis.call('ZCARD', KEYS[1]), 'MAX_DEVICES'}
-    end
-    redis.call('ZADD', KEYS[1], expireMs, ARGV[1])
-    redis.call('ZADD', KEYS[2], expireMs, ARGV[2])
-    redis.call('ZADD', KEYS[3], expireMs, ARGV[2])
-    redis.call('PEXPIRE', KEYS[2], ttlMs)
-    return {1, redis.call('ZCARD', KEYS[1]), 'RENEWED'}
-end
-
-local currentOnline = redis.call('ZCARD', KEYS[1])
-local maxOnline = tonumber(ARGV[5])
-if (maxOnline >= 0) and (currentOnline >= maxOnline) then
-    return {0, currentOnline, 'MAX_USERS'}
-end
-
-redis.call('ZADD', KEYS[1], expireMs, ARGV[1])
-redis.call('ZADD', KEYS[2], expireMs, ARGV[2])
-redis.call('ZADD', KEYS[3], expireMs, ARGV[2])
-redis.call('PEXPIRE', KEYS[2], ttlMs)
-return {1, currentOnline + 1, 'OK'}
-";
-
-    public const string OnlineReleaseLuaScript = @"
--- KEYS[1] = OnlineUsers ZSet
--- KEYS[2] = UserDevices:{userId} ZSet
--- KEYS[3] = OnlineConnections ZSet
--- ARGV[1] = userId
--- ARGV[2] = connectionId
--- ARGV[3] = nowMs
-
-redis.call('ZREM', KEYS[2], ARGV[2])
-redis.call('ZREM', KEYS[3], ARGV[2])
-redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', tonumber(ARGV[3]))
-if redis.call('ZCARD', KEYS[2]) == 0 then
-    redis.call('ZREM', KEYS[1], ARGV[1])
-    redis.call('UNLINK', KEYS[2])
-end
-return 1
-";
-
     private static readonly SemaphoreSlim LocalQuotaLock = new(1, 1);
 
     // In-memory fallback state when Redis IConnectionMultiplexer is not registered (e.g. SQLite unit tests)
@@ -186,9 +105,14 @@ return 1
         var mux = LazyServiceProvider?.LazyGetService<IConnectionMultiplexer>();
         return mux is { IsConnected: true } ? mux : null;
     }
-    private RedisKey OnlineUsersKey => $"{KeyPrefix}OnlineUsers";
-    private RedisKey OnlineConnsKey => $"{KeyPrefix}OnlineConns";
-    private RedisKey UserDevicesKey(Guid userId) => $"{KeyPrefix}UserDevices:{userId:N}";
+    private IOnlineManager GetOnlineManagerIfRedisConnected()
+    {
+        if (GetConnectedRedis() == null)
+        {
+            return null;
+        }
+        return LazyServiceProvider?.LazyGetService<IOnlineManager>();
+    }
     private RedisKey CooldownPersonalKey => $"{KeyPrefix}Cooldown:Personal";
     private RedisKey CooldownShopKey => $"{KeyPrefix}Cooldown:Shop";
     private RedisKey RejectedCounterKey(DateTimeOffset now) => $"{KeyPrefix}Rejected:{now:yyyyMMdd}";
@@ -626,27 +550,22 @@ return 1
         long currentOnline;
         string codeTag;
 
-        var mux = GetConnectedRedis();
-        if (mux != null)
+        var onlineMgr = GetOnlineManagerIfRedisConnected();
+        if (onlineMgr != null)
         {
-            var db = mux.GetDatabase();
-            var res = (RedisResult[])await db.ScriptEvaluateAsync(
-                OnlineAdmissionLuaScript,
-                [OnlineUsersKey, UserDevicesKey(userId), OnlineConnsKey],
-                [
-                    userStr,
-                    connectionId,
-                    nowMs,
-                    expireMs,
-                    quotas.MaxOnlineUsers,
-                    quotas.MaxDevicesPerUser,
-                    quotas.MaxOnlineConnections,
-                    isAdmin ? "1" : "0"
-                ]);
+            var res = await onlineMgr.TryAcquireOnlineSlotAsync(
+                userId,
+                connectionId,
+                quotas.MaxOnlineUsers,
+                quotas.MaxDevicesPerUser,
+                quotas.MaxOnlineConnections,
+                leaseSeconds,
+                isAdmin,
+                cancellationToken);
 
-            allowed = (int)res[0] == 1;
-            currentOnline = (long)res[1];
-            codeTag = (string)res[2];
+            allowed = res.Allowed;
+            currentOnline = res.CurrentOnlineUsers;
+            codeTag = res.CodeTag;
         }
         else
         {
@@ -663,8 +582,8 @@ return 1
 
         if (allowed)
         {
-            var statMgr = LazyServiceProvider.LazyGetService<IConnectionStatManager>();
-            if (statMgr != null && mux != null)
+            var statMgr = LazyServiceProvider?.LazyGetService<IConnectionStatManager>();
+            if (statMgr != null && onlineMgr != null)
             {
                 _ = statMgr.RecordOnlinePeakAsync(currentOnline, "LicenseOnlineAdmission");
             }
@@ -723,25 +642,18 @@ return 1
             return;
         }
 
-        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var leaseSeconds = Math.Max(15, _licenseOptions.Value.OnlineLeaseSeconds);
-        var expireMs = nowMs + leaseSeconds * 1000L;
-        var userStr = userId.ToString("N");
-
-        var mux = GetConnectedRedis();
-        if (mux != null)
+        var onlineMgr = GetOnlineManagerIfRedisConnected();
+        if (onlineMgr != null)
         {
-            var db = mux.GetDatabase();
-            var batch = db.CreateBatch();
-            _ = batch.SortedSetAddAsync(OnlineUsersKey, userStr, expireMs);
-            _ = batch.SortedSetAddAsync(UserDevicesKey(userId), connectionId, expireMs);
-            _ = batch.SortedSetAddAsync(OnlineConnsKey, connectionId, expireMs);
-            _ = batch.KeyExpireAsync(UserDevicesKey(userId), TimeSpan.FromSeconds(leaseSeconds + 10));
-            batch.Execute();
-            await Task.CompletedTask;
+            await onlineMgr.RenewOnlineSlotAsync(userId, connectionId, leaseSeconds, cancellationToken);
         }
         else
         {
+            var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var expireMs = nowMs + leaseSeconds * 1000L;
+            var userStr = userId.ToString("N");
+
             lock (InMemoryOnlineSync)
             {
                 if (InMemoryOnlineUsers.ContainsKey(userStr))
@@ -767,20 +679,16 @@ return 1
             return;
         }
 
-        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        var userStr = userId.ToString("N");
-
-        var mux = GetConnectedRedis();
-        if (mux != null)
+        var onlineMgr = GetOnlineManagerIfRedisConnected();
+        if (onlineMgr != null)
         {
-            var db = mux.GetDatabase();
-            await db.ScriptEvaluateAsync(
-                OnlineReleaseLuaScript,
-                [OnlineUsersKey, UserDevicesKey(userId), OnlineConnsKey],
-                [userStr, connectionId, nowMs]);
+            await onlineMgr.ReleaseOnlineSlotAsync(userId, connectionId, cancellationToken);
         }
         else
         {
+            var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var userStr = userId.ToString("N");
+
             lock (InMemoryOnlineSync)
             {
                 InMemoryConnections.Remove(connectionId);
@@ -824,14 +732,11 @@ return 1
         var nowMs = now.ToUnixTimeMilliseconds();
 
         var mux = GetConnectedRedis();
-        if (mux != null)
+        var onlineMgr = mux != null ? LazyServiceProvider?.LazyGetService<IOnlineManager>() : null;
+        if (mux != null && onlineMgr != null)
         {
-            var db = mux.GetDatabase();
-            await db.SortedSetRemoveRangeByScoreAsync(OnlineUsersKey, double.NegativeInfinity, nowMs);
-            await db.SortedSetRemoveRangeByScoreAsync(OnlineConnsKey, double.NegativeInfinity, nowMs);
-            onlineUsers = await db.SortedSetLengthAsync(OnlineUsersKey);
-            onlineConns = await db.SortedSetLengthAsync(OnlineConnsKey);
-            var rejVal = await db.StringGetAsync(RejectedCounterKey(now));
+            (onlineUsers, onlineConns) = await onlineMgr.GetOnlineCountsAsync(cancellationToken);
+            var rejVal = await mux.GetDatabase().StringGetAsync(RejectedCounterKey(now));
             rejectedToday = rejVal.HasValue && long.TryParse(rejVal.ToString(), out var parsed) ? parsed : 0;
         }
         else
