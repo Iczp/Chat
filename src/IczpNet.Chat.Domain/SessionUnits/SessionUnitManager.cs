@@ -660,11 +660,15 @@ public class SessionUnitManager(
             Assert.If(entity.SessionId != messageSessionId.Value, $"Not in same session,messageId:{messageId}");
         }
 
-        if ((entity.Setting.ReadMessageId > lastMessageId ||
-            (!isForce && entity.Setting.ReadMessageId == lastMessageId)) &&
-            entity.PublicBadge == 0 &&
-            entity.PrivateBadge == 0)
-            return entity;
+        if (entity.Setting.ReadMessageId > lastMessageId ||
+            (!isForce && entity.Setting.ReadMessageId == lastMessageId))
+        {
+            var cached = await SessionUnitCacheManager.GetAsync(entity.Id);
+            var hasRedisBadge = cached != null && (cached.PublicBadge > 0 || cached.PrivateBadge > 0 ||
+                cached.RemindAllCount > 0 || cached.RemindMeCount > 0 || cached.FollowingCount > 0);
+            if (!hasRedisBadge && entity.PublicBadge == 0 && entity.PrivateBadge == 0)
+                return entity;
+        }
 
         if (entity.Setting.ReadMessageId.HasValue && entity.Setting.ReadMessageId.Value > lastMessageId)
         {
