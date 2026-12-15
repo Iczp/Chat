@@ -8,6 +8,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using System;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using Volo.Abp;
 using Volo.Abp.AspNetCore;
@@ -21,6 +22,8 @@ public class Program
 {
     public static async Task Main(string[] args)
     {
+        // Avoid .NET ThreadPool starvation during concurrent MessageSentEto bursts.
+        ThreadPool.SetMinThreads(256, 256);
         Log.Logger = new LoggerConfiguration().WriteTo.Console().CreateLogger();
         try
         {

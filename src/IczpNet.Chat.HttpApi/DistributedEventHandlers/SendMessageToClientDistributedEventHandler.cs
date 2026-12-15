@@ -1,4 +1,4 @@
-using IczpNet.Chat.CommandPayloads;
+﻿using IczpNet.Chat.CommandPayloads;
 using IczpNet.Chat.Commands;
 using Volo.Abp.Domain.Entities.Events;
 using Volo.Abp.EventBus;
@@ -51,15 +51,24 @@ public class SendMessageToClientDistributedEventHandler(
 
         async Task DeliverAsync()
         {
-            foreach (var (connectionId, scopes) in recipients)
+            await Task.WhenAll(recipients.Select(async recipient =>
             {
-                await HubContext.Clients.Client(connectionId).ReceivedMessage(new CommandPayload
+                var (connectionId, scopes) = recipient;
+                try
                 {
-                    Command = eventData.Command,
-                    Payload = eventData,
-                    Scopes = scopes
-                });
-            }
+                    await HubContext.Clients.Client(connectionId).ReceivedMessage(new CommandPayload
+                    {
+                        Command = eventData.Command,
+                        Payload = eventData,
+                        Scopes = scopes
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogWarning(ex, "Deliver {Command} for message {MessageId} to connection {ConnectionId} failed",
+                        eventData.Command, eventData.MessageId, connectionId);
+                }
+            }));
         }
 
         Logger.LogDebug("Delivered {Command} for message {MessageId} to {Count} connections",
@@ -137,6 +146,10 @@ public class SendMessageToClientDistributedEventHandler(
         }
     }
 
+    private const int InitialGapWaitMs = 300;
+    private const int GapQuietWaitMs = 1000;
+    private const int MaxGapBudgetMs = 3000;
+
     private static void ReleaseNext(Stream stream, bool allowGap = false)
     {
         if (stream.Sending || stream.Pending.Count == 0) return;
@@ -148,7 +161,7 @@ public class SendMessageToClientDistributedEventHandler(
             if (stream.Gap == null)
             {
                 stream.Gap = new object();
-                _ = ExpireGapAsync(stream, stream.Gap, stream.Last == 0 ? 1000 : 12000);
+                _ = ExpireGapAsync(stream, stream.Gap, stream.Last == 0 ? InitialGapWaitMs : GapQuietWaitMs);
             }
             return;
         }
@@ -160,9 +173,8 @@ public class SendMessageToClientDistributedEventHandler(
 
     private static async Task ExpireGapAsync(Stream stream, object gap, int delayMs)
     {
-        // Badge fan-out can delay a predecessor while later events continue
-        // arriving. Give an active burst 12 s of quiet, capped at 45 s in total.
-        // An unknown initial sequence on a remote host keeps its short bootstrap.
+        // Keep a bounded short reorder window so a missing/invisible predecessor
+        // never stalls live SignalR delivery for 12s+.
         var started = Environment.TickCount64;
         var remaining = delayMs;
         while (true)
@@ -173,7 +185,7 @@ public class SendMessageToClientDistributedEventHandler(
                 if (!ReferenceEquals(stream.Gap, gap)) return;
                 var now = Environment.TickCount64;
                 var quietLeft = delayMs - (now - stream.LastArrival);
-                var budgetLeft = 45000 - (now - started);
+                var budgetLeft = MaxGapBudgetMs - (now - started);
                 if (stream.Last == 0 || quietLeft <= 0 || budgetLeft <= 0)
                 {
                     ReleaseNext(stream, allowGap: true);
