@@ -127,8 +127,14 @@ public partial class MessageManager
         }
         if (TryCanUseAsyncHotWindow(items, cleanupOnRollback))
         {
-            await PersistMessagesHotWindowAsync(sessionId, items, ownedUnit, batchId, waitPredecessorMs, timer, token, releasePredecessor);
-            return;
+            var wm = await HotMessageWindowStore.GetWatermarkAsync(sessionId, token);
+            if (!wm.Exists || (wm.MaxSeq - wm.FlushedSeq) <= 10_000)
+            {
+                await PersistMessagesHotWindowAsync(sessionId, items, ownedUnit, batchId, waitPredecessorMs, timer, token, releasePredecessor);
+                return;
+            }
+            Logger.LogWarning("Hot window backpressure triggered for session {SessionId} (MaxSeq={MaxSeq}, FlushedSeq={FlushedSeq}); falling back to sync SQL.",
+                sessionId, wm.MaxSeq, wm.FlushedSeq);
         }
         using var fallbackSqlUow = UnitOfWorkManager.Current?.Options.IsTransactional == true
             ? null
@@ -138,61 +144,57 @@ public partial class MessageManager
             fallbackSqlUow.Items[PublishDistributedEventForMessageCreatedLocalEventHandler.DeferOutboxFlushItemKey] = true;
         }
         var effectiveSqlUnit = fallbackSqlUow ?? ownedUnit;
-        long lastAllocated = 0;
-        if (Config?.EnableAsyncHotWindow == true &&
-            string.Equals(Config.MessageIdMode, "RedisWatermark", StringComparison.OrdinalIgnoreCase))
+        long upper;
+        var usedRedisBatchSeq = false;
+        if (Config?.EnableAsyncHotWindow == true && items.All(x => x.Message.Id <= 0))
         {
-            var head = await PendingWrites.LockAsync(sessionId, token);
-            if (head.Max != head.Flushed)
-            {
-                // Keep attachment binding and all preceding writes in the same ordered transaction.
-                if (head.Max - head.Flushed > 128)
-                    throw new Volo.Abp.UserFriendlyException("本会话消息积压，请使用相同客户端消息 ID 重试。");
-                var drained = await HotMessageDbFlusherWorker.DrainLockedAsync(sessionId, head, null,
-                    PendingWrites, Repository, SessionRepository, SessionUnitSettingRepository, CurrentTenant, token);
-                if (drained.Through != head.Max) throw new InvalidOperationException("Incomplete journal drain.");
-                UnitOfWorkManager.Current.OnCompleted(async () =>
+            // Keep sync fallback SessionSeq continuous with the Redis watermark when hot window is enabled.
+            var alloc = await MessageNumberAllocator.AllocateBatchAsync(
+                sessionId,
+                items.Count,
+                async ct =>
                 {
-                    try
-                    {
-                        await HotMessageWindowStore.AdvanceFlushedSeqAsync(sessionId, drained.Through, drained.LastId);
-                    }
-                    catch (Exception ex)
-                    {
-                        Logger.LogWarning(ex, "Failed to advance cached SQL watermark for {SessionId}.", sessionId);
-                    }
-                });
-            }
-            lastAllocated = head.LastId;
-        }
-        if (string.Equals(Config?.MessageIdMode, "RedisWatermark", StringComparison.OrdinalIgnoreCase) &&
-            items.Any(x => x.Message.Id <= 0))
-        {
-            var (startId, _) = await MessageNumberAllocator.AllocateMessageIdsAsync(items.Count, token);
-            if (startId <= lastAllocated) throw new InvalidOperationException("Message ID watermark regressed.");
+                    var session = await SessionRepository.GetAsync(sessionId, includeDetails: false, cancellationToken: ct);
+                    return new SessionSeqBaseline(session.LastMessageSeq, session.LastMessageSeq, session.LastMessageId ?? 0L);
+                },
+                token);
             for (var i = 0; i < items.Count; i++)
             {
-                if (items[i].Message.Id <= 0)
+                items[i].Message.SetId(alloc.StartMessageId + i);
+                items[i].Message.SetSessionSeq(alloc.StartSessionSeq + i);
+            }
+            upper = alloc.EndSessionSeq;
+            usedRedisBatchSeq = true;
+        }
+        else
+        {
+            if (items.Any(x => x.Message.Id <= 0))
+            {
+                var (startId, _) = await MessageNumberAllocator.AllocateMessageIdsAsync(items.Count, token);
+                for (var i = 0; i < items.Count; i++)
                 {
-                    items[i].Message.SetId(startId + i);
+                    if (items[i].Message.Id <= 0)
+                    {
+                        items[i].Message.SetId(startId + i);
+                    }
                 }
             }
+            var allPreassignedIds = items.All(x => x.Message.Id > 0);
+            if (items.Count > 1 && allPreassignedIds)
+            {
+                items.Sort((a, b) => a.Message.Id.CompareTo(b.Message.Id));
+                first = items[0];
+                last = items[^1].Message;
+            }
+            // Note: Chat_Session.LastMessageId has an active FK to Chat_Message.Id, so LastMessageId
+            // must be written after InsertAsync/InsertManyAsync using the already-known upper SessionSeq
+            // (eliminating the Chat_Message subquery while respecting FK integrity).
+            upper = items.Count == 1
+                ? await SessionRepository.UpdateLastMessageSeqAsync(sessionId, token)
+                : await SessionRepository.AllocateMessageRangeAsync(sessionId, items.Count, token);
+            for (var i = 0; i < items.Count; i++)
+                items[i].Message.SetSessionSeq(upper - items.Count + i + 1);
         }
-        var allPreassignedIds = items.All(x => x.Message.Id > 0);
-        if (items.Count > 1 && allPreassignedIds)
-        {
-            items.Sort((a, b) => a.Message.Id.CompareTo(b.Message.Id));
-            first = items[0];
-            last = items[^1].Message;
-        }
-        // Note: Chat_Session.LastMessageId has an active FK to Chat_Message.Id, so LastMessageId
-        // must be written after InsertAsync/InsertManyAsync using the already-known upper SessionSeq
-        // (eliminating the Chat_Message subquery while respecting FK integrity).
-        var upper = items.Count == 1
-            ? await SessionRepository.UpdateLastMessageSeqAsync(sessionId, token)
-            : await SessionRepository.AllocateMessageRangeAsync(sessionId, items.Count, token);
-        for (var i = 0; i < items.Count; i++)
-            items[i].Message.SetSessionSeq(upper - items.Count + i + 1);
         var allocated = timer.ElapsedMilliseconds;
         if (cleanupOnRollback)
             await MessageCacheManager.PrepareRoomMessageWriteAsync(sessionId);
@@ -212,8 +214,14 @@ public partial class MessageManager
             await BindAttachmentsAfterInsertAsync(item.Message, item.Content);
         var bound = timer.ElapsedMilliseconds;
 
-        if (await SessionRepository.UpdateLastMessageIdAsync(sessionId, last.Id, upper, token) != 1)
+        if (usedRedisBatchSeq)
+        {
+            await SessionRepository.AdvanceLastMessageStateAsync(sessionId, upper, last.Id, token);
+        }
+        else if (await SessionRepository.UpdateLastMessageIdAsync(sessionId, last.Id, upper, token) != 1)
+        {
             throw new InvalidOperationException("The latest message does not match the allocated session sequence.");
+        }
 
         // Persist sender watermarks atomically with the message, including on process shutdown.
         await SessionUnitSettingRepository.UpdateLastSendsAsync(
@@ -238,6 +246,10 @@ public partial class MessageManager
         if (ownedUnit != null)
             await ownedUnit.CompleteAsync(token);
         var completed = timer.ElapsedMilliseconds;
+        if (usedRedisBatchSeq)
+        {
+            await HotMessageWindowStore.AdvanceFlushedSeqAsync(sessionId, upper, last.Id);
+        }
         try
         {
             // Do not let work that uses scoped services escape the request.
@@ -274,7 +286,6 @@ public partial class MessageManager
                 completed - beforeComplete, cached - completed, lockWindowMs, timer.ElapsedMilliseconds);
     }
 
-    private IPendingMessageRepository PendingWrites => LazyServiceProvider.LazyGetRequiredService<IPendingMessageRepository>();
     private IHotMessageWindowStore HotMessageWindowStore => LazyServiceProvider.LazyGetRequiredService<IHotMessageWindowStore>();
     private IMessageStreamIngestor MessageStreamIngestor => LazyServiceProvider.LazyGetRequiredService<IMessageStreamIngestor>();
 
@@ -282,7 +293,6 @@ public partial class MessageManager
         Config?.EnableAsyncHotWindow == true &&
         string.Equals(Config.MessageIdMode, "RedisWatermark", StringComparison.OrdinalIgnoreCase) &&
         !cleanupOnRollback &&
-        items.All(x => !string.IsNullOrEmpty(x.Message.ClientMessageId)) &&
         !items.Any(x => x.Message.ForwardMessageId.HasValue || x.Content is HistoryContent || CollectAttachmentBlobIds(x.Content).Count > 0);
 
     private async Task PersistMessagesHotWindowAsync(
@@ -295,41 +305,34 @@ public partial class MessageManager
         CancellationToken token,
         Action releasePredecessor = null)
     {
-        using var journal = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: true);
-        var head = await PendingWrites.LockAsync(sessionId, token);
-        if (head.Max - head.Flushed + items.Count > 10_000)
-            throw new Volo.Abp.UserFriendlyException("本会话消息积压，请稍后重试。");
-
-        var clients = items.Select(x => x.Message.ClientMessageId).ToArray();
-        var previous = await PendingWrites.FindBatchAsync(sessionId, clients, token);
-        var fresh = new List<PendingMessage>();
-        foreach (var item in items)
+        var cacheInputs = items.Select(x =>
         {
-            var queued = previous.FirstOrDefault(x => x.SenderSessionUnitId == item.Sender.Id &&
-                x.ClientMessageId == item.Message.ClientMessageId);
-            if (queued == null) fresh.Add(item);
-            else
+            var dto = ObjectMapper.Map<Message, MessageCacheItem>(x.Message);
+            if (x.Snapshot != null && dto.SenderSessionUnit == null)
             {
-                item.Message.SetId(queued.Id);
-                item.Message.SetSessionSeq(queued.SessionSeq);
+                dto.SenderSessionUnit = x.Snapshot;
             }
-        }
-        if (fresh.Count == 0)
-        {
-            await journal.CompleteAsync(token);
-            return;
-        }
-        items = fresh;
-        var (startId, _) = await MessageNumberAllocator.AllocateMessageIdsAsync(items.Count, token);
-        if (startId <= head.LastId) throw new InvalidOperationException("Message ID watermark regressed.");
+            return dto;
+        }).ToList();
+
+        var committedItems = await HotMessageWindowStore.CommitHotBatchAsync(
+            sessionId,
+            cacheInputs,
+            async ct =>
+            {
+                var session = await SessionRepository.GetAsync(sessionId, includeDetails: false, cancellationToken: ct);
+                return new SessionSeqBaseline(session.LastMessageSeq, session.LastMessageSeq, session.LastMessageId ?? 0L);
+            },
+            token);
+
         var envelopes = new List<HotStreamMessageEnvelope>(items.Count);
         for (var i = 0; i < items.Count; i++)
         {
-            items[i].Message.SetId(startId + i);
-            items[i].Message.SetSessionSeq(checked(head.Max + i + 1));
+            items[i].Message.SetId(committedItems[i].Id);
+            items[i].Message.SetSessionSeq(committedItems[i].SessionSeq);
             envelopes.Add(new HotStreamMessageEnvelope
             {
-                Journaled = true,
+                Journaled = false,
                 StoredContentJson = items[i].Message.ContentJson,
                 SenderType = items[i].Message.SenderType,
                 ReceiverType = items[i].Message.ReceiverType,
@@ -359,33 +362,17 @@ public partial class MessageManager
             });
         }
 
-        var rows = envelopes.Select(env =>
-        {
-            _ = Message.RestoreHotMessage(env);
-            return new PendingMessageWrite
-            {
-                Id = env.MessageId, SessionId = sessionId, SessionSeq = env.SessionSeq,
-                SenderSessionUnitId = env.SenderSessionUnitId.Value, ClientMessageId = env.ClientMessageId,
-                Payload = System.Text.Json.JsonSerializer.Serialize(env)
-            };
-        }).ToList();
-        await PendingWrites.AppendAsync(rows, token);
-        await journal.CompleteAsync(token);
+        await MessageStreamIngestor.PublishBatchAsync(sessionId, envelopes, token);
+
+        // 权威序号与持久化流均已确认落盘，立刻唤醒下一批并发请求，避免后置缓存刷新形成队头阻塞
         releasePredecessor?.Invoke();
+
         if (ownedUnit != null) await ownedUnit.CompleteAsync(token);
 
-        // The durable journal survives failed publication and cache eviction.
         var last = items[^1].Message;
         try
         {
             var cacheToken = ownedUnit == null ? token : CancellationToken.None;
-            var committedItems = items.Select(x =>
-            {
-                var dto = ObjectMapper.Map<Message, MessageCacheItem>(x.Message);
-                dto.SenderSessionUnit ??= x.Snapshot;
-                return dto;
-            }).ToList();
-            await HotMessageWindowStore.ProjectAsync(sessionId, committedItems, head.Flushed, cacheToken);
             var cacheEntries = new List<KeyValuePair<MessageCacheKey, MessageCacheItem>>(committedItems.Count);
             for (var i = 0; i < committedItems.Count; i++)
             {
@@ -413,14 +400,6 @@ public partial class MessageManager
             Logger.LogWarning(ex, "Hot window post-commit cache update failed for session {SessionId}.", sessionId);
         }
 
-        try
-        {
-            await MessageStreamIngestor.PublishBatchAsync(sessionId, envelopes, token);
-        }
-        catch (Exception ex)
-        {
-            Logger.LogWarning(ex, "Stream notification failed for session {SessionId}; journal recovery will drain it.", sessionId);
-        }
         Logger.LogInformation("HotWindowBatch BatchId={BatchId} SessionId={SessionId} Count={Count} WaitPredecessorMs={Wait} TotalMs={Total}",
             batchId, sessionId, items.Count, waitPredecessorMs, timer.ElapsedMilliseconds);
     }

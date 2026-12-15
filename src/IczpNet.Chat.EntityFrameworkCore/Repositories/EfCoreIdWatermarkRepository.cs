@@ -97,4 +97,38 @@ public class EfCoreIdWatermarkRepository(
             }
         }
     }
+
+    public virtual async Task<long?> ReadOffsetAsync(string streamKey, CancellationToken cancellationToken = default)
+    {
+        var db = await dbContextProvider.GetDbContextAsync();
+        return await db.IdWatermark.AsNoTracking()
+            .Where(x => x.Key == streamKey)
+            .Select(x => (long?)x.NextAvailableId)
+            .SingleOrDefaultAsync(cancellationToken);
+    }
+
+    public virtual async Task SaveOffsetAsync(string streamKey, long offset, CancellationToken cancellationToken = default)
+    {
+        var db = await dbContextProvider.GetDbContextAsync();
+        var nextOffset = checked(offset + 1);
+        var now = DateTime.UtcNow;
+        var affected = await db.IdWatermark
+            .Where(x => x.Key == streamKey)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(x => x.NextAvailableId, x => x.NextAvailableId < nextOffset ? nextOffset : x.NextAvailableId)
+                .SetProperty(x => x.LastModificationTime, now),
+                cancellationToken);
+
+        if (affected == 0)
+        {
+            await db.IdWatermark.AddAsync(new IdWatermark
+            {
+                Key = streamKey,
+                NextAvailableId = nextOffset,
+                StepSize = 1,
+                LastModificationTime = now
+            }, cancellationToken);
+            await db.SaveChangesAsync(cancellationToken);
+        }
+    }
 }

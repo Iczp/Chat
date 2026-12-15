@@ -11,4 +11,8 @@ public interface IIdWatermarkRepository
         string key = IdWatermark.MessageIdKey,
         int? stepSize = null,
         CancellationToken cancellationToken = default);
+
+    Task<long?> ReadOffsetAsync(string streamKey, CancellationToken cancellationToken = default);
+
+    Task SaveOffsetAsync(string streamKey, long offset, CancellationToken cancellationToken = default);
 }

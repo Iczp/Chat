@@ -819,17 +819,6 @@ public static class ChatDbContextModelCreatingExtensions
             b.HasOne(x => x.Template).WithMany().HasForeignKey(x => x.TemplateId).OnDelete(DeleteBehavior.Restrict);
         });
 
-        builder.Entity<PendingMessageWrite>(b =>
-        {
-            b.ToTable($"{ChatDbProperties.DbTablePrefix}_PendingMessageWrite", ChatDbProperties.DbSchema);
-            b.HasKey(x => x.Id);
-            b.Property(x => x.Id).ValueGeneratedNever();
-            b.Property(x => x.Payload).IsRequired();
-            b.Property(x => x.ClientMessageId).IsRequired().HasMaxLength(26);
-            b.HasIndex(x => new { x.SessionId, x.SessionSeq }).IsUnique();
-            b.HasIndex(x => new { x.SenderSessionUnitId, x.ClientMessageId }).IsUnique();
-        });
-
         builder.Entity<IdWatermark>(b =>
         {
             b.ToTable($"{ChatDbProperties.DbTablePrefix}_{nameof(IdWatermark)}", ChatDbProperties.DbSchema);

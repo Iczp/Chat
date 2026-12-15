@@ -4494,40 +4494,6 @@ namespace IczpNet.Chat.Migrations
                     b.ToTable("Chat_MessageChangeCursor", (string)null);
                 });
 
-            modelBuilder.Entity("IczpNet.Chat.MessageSections.Messages.PendingMessageWrite", b =>
-                {
-                    b.Property<long>("Id")
-                        .HasColumnType("bigint");
-
-                    b.Property<string>("ClientMessageId")
-                        .IsRequired()
-                        .HasMaxLength(26)
-                        .HasColumnType("nvarchar(26)");
-
-                    b.Property<string>("Payload")
-                        .IsRequired()
-                        .HasColumnType("nvarchar(max)");
-
-                    b.Property<Guid>("SenderSessionUnitId")
-                        .HasColumnType("uniqueidentifier");
-
-                    b.Property<Guid>("SessionId")
-                        .HasColumnType("uniqueidentifier");
-
-                    b.Property<long>("SessionSeq")
-                        .HasColumnType("bigint");
-
-                    b.HasKey("Id");
-
-                    b.HasIndex("SenderSessionUnitId", "ClientMessageId")
-                        .IsUnique();
-
-                    b.HasIndex("SessionId", "SessionSeq")
-                        .IsUnique();
-
-                    b.ToTable("Chat_PendingMessageWrite", (string)null);
-                });
-
             modelBuilder.Entity("IczpNet.Chat.MessageSections.ScheduledArticleMessage", b =>
                 {
                     b.Property<Guid>("Id")
