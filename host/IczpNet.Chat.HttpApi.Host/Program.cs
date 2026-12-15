@@ -1,5 +1,6 @@
 using System;
 using System.Net;
+using System.Threading;
 using System.Threading.Tasks;
 using IczpNet.AbpCommons;
 using Microsoft.AspNetCore.Builder;
@@ -17,6 +18,8 @@ public class Program
 {
     public async static Task<int> Main(string[] args)
     {
+        // Avoid .NET ThreadPool starvation during sudden HTTP/SignalR/Redis concurrency bursts.
+        ThreadPool.SetMinThreads(256, 256);
         Log.Logger = new LoggerConfiguration().WriteTo.Console().CreateLogger();
         try
         {
