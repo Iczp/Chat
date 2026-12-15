@@ -4494,30 +4494,38 @@ namespace IczpNet.Chat.Migrations
                     b.ToTable("Chat_MessageChangeCursor", (string)null);
                 });
 
-            modelBuilder.Entity("IczpNet.Chat.MessageSections.Messages.SnowflakeNodeLease", b =>
+            modelBuilder.Entity("IczpNet.Chat.MessageSections.Messages.PendingMessageWrite", b =>
                 {
-                    b.Property<int>("WorkerId")
-                        .HasColumnType("int");
-
-                    b.Property<bool>("IsReleased")
-                        .HasColumnType("bit");
-
-                    b.Property<long>("LastHeartbeatUtcMs")
+                    b.Property<long>("Id")
                         .HasColumnType("bigint");
 
-                    b.Property<long>("LeaseEpoch")
+                    b.Property<string>("ClientMessageId")
+                        .IsRequired()
+                        .HasMaxLength(26)
+                        .HasColumnType("nvarchar(26)");
+
+                    b.Property<string>("Payload")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<Guid>("SenderSessionUnitId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("SessionId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<long>("SessionSeq")
                         .HasColumnType("bigint");
 
-                    b.Property<string>("OwnerInstance")
-                        .HasMaxLength(128)
-                        .HasColumnType("nvarchar(128)");
+                    b.HasKey("Id");
 
-                    b.Property<long>("ReservedUntilUtcMs")
-                        .HasColumnType("bigint");
+                    b.HasIndex("SenderSessionUnitId", "ClientMessageId")
+                        .IsUnique();
 
-                    b.HasKey("WorkerId");
+                    b.HasIndex("SessionId", "SessionSeq")
+                        .IsUnique();
 
-                    b.ToTable("Chat_SnowflakeNodeLease", (string)null);
+                    b.ToTable("Chat_PendingMessageWrite", (string)null);
                 });
 
             modelBuilder.Entity("IczpNet.Chat.MessageSections.ScheduledArticleMessage", b =>

@@ -632,10 +632,7 @@ public static class ChatDbContextModelCreatingExtensions
         });
         builder.Entity<Message>(b =>
             {
-                if (ChatDbProperties.UseSnowflakeMessageId)
-                {
-                    b.Property(x => x.Id).ValueGeneratedNever();
-                }
+                b.Property(x => x.Id).ValueGeneratedNever();
 
                 b.HasIndex(message => new { message.SenderSessionUnitId, message.ClientMessageId })
                 .HasDatabaseName(MessageRepository.ClientMessageIdIndexName)
@@ -822,12 +819,15 @@ public static class ChatDbContextModelCreatingExtensions
             b.HasOne(x => x.Template).WithMany().HasForeignKey(x => x.TemplateId).OnDelete(DeleteBehavior.Restrict);
         });
 
-        builder.Entity<SnowflakeNodeLease>(b =>
+        builder.Entity<PendingMessageWrite>(b =>
         {
-            b.ToTable($"{ChatDbProperties.DbTablePrefix}_{nameof(SnowflakeNodeLease)}", ChatDbProperties.DbSchema);
-            b.HasKey(x => x.WorkerId);
-            b.Property(x => x.WorkerId).ValueGeneratedNever();
-            b.Property(x => x.OwnerInstance).HasMaxLength(128);
+            b.ToTable($"{ChatDbProperties.DbTablePrefix}_PendingMessageWrite", ChatDbProperties.DbSchema);
+            b.HasKey(x => x.Id);
+            b.Property(x => x.Id).ValueGeneratedNever();
+            b.Property(x => x.Payload).IsRequired();
+            b.Property(x => x.ClientMessageId).IsRequired().HasMaxLength(26);
+            b.HasIndex(x => new { x.SessionId, x.SessionSeq }).IsUnique();
+            b.HasIndex(x => new { x.SenderSessionUnitId, x.ClientMessageId }).IsUnique();
         });
 
         builder.Entity<IdWatermark>(b =>

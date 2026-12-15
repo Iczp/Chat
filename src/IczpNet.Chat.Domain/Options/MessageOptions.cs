@@ -12,9 +12,9 @@ public class MessageOptions
     public bool DurableDeveloperDispatchEnabled { get; set; }
     // Enable only when every host allocates the latest-state projections.
     public bool ChangeSyncV2Enabled { get; set; }
-    // Enable only after Chat_Message.Id IDENTITY is removed and EF mapping uses ValueGeneratedNever.
-    public bool UseSnowflakeMessageId { get; set; }
-    public string MessageIdMode { get; set; } = "Snowflake";
+    // Chat_Message.Id uses pre-assigned RedisWatermark IDs (ValueGeneratedNever).
+    public string MessageIdMode { get; set; } = "RedisWatermark";
+
     public bool EnableAsyncHotWindow { get; set; }
     public int StreamPartitionCount { get; set; } = 16;
     public bool DisableSendPreLock { get; set; }

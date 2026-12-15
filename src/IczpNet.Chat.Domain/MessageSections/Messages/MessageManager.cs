@@ -94,7 +94,6 @@ public partial class MessageManager(
     protected IJsonSerializer JsonSerializer { get; } = jsonSerializer;
     protected IRepository<MessageReminder> MessageReminderRepository { get; } = messageReminderRepository;
     protected ISessionGenerator SessionGenerator { get; } = sessionGenerator;
-    protected IMessageIdGenerator MessageIdGenerator => LazyServiceProvider.LazyGetRequiredService<IMessageIdGenerator>();
     protected IMessageNumberAllocator MessageNumberAllocator => LazyServiceProvider.LazyGetRequiredService<IMessageNumberAllocator>();
     protected virtual DistributedCacheEntryOptions CacheOptions => Config.CacheOptions;
 
@@ -405,23 +404,19 @@ public partial class MessageManager(
         var preferAsyncHotWindow = Config?.EnableAsyncHotWindow == true &&
             string.Equals(Config.MessageIdMode, "RedisWatermark", StringComparison.OrdinalIgnoreCase);
 
-        if (preferAsyncHotWindow && senderSessionUnit.SessionId.HasValue)
-        {
-            var hit = await HotMessageWindowStore.TryGetByClientMessageIdAsync(
-                senderSessionUnit.SessionId.Value, senderSessionUnit.Id, clientMessageId, cancellationToken);
-            if (hit.HasValue)
-            {
-                var replayed = new Message(senderSessionUnit);
-                replayed.SetId(hit.Value.Id);
-                replayed.SetSessionSeq(hit.Value.SessionSeq);
-                replayed.ClientMessageId = clientMessageId;
-                return replayed;
-            }
-        }
-
         try
         {
             using var uow = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: !preferAsyncHotWindow);
+            if (preferAsyncHotWindow)
+            {
+                var pending = await PendingWrites.FindAsync(senderSessionUnit.Id, clientMessageId, cancellationToken);
+                if (pending != null)
+                {
+                    var replay = System.Text.Json.JsonSerializer.Deserialize<HotStreamMessageEnvelope>(pending.Payload);
+                    await uow.CompleteAsync(cancellationToken);
+                    return Message.RestoreHotMessage(replay);
+                }
+            }
             var existing = await Repository.FindAsync(x => x.SenderSessionUnitId == senderSessionUnit.Id &&
                 x.ClientMessageId == clientMessageId, cancellationToken: cancellationToken);
             var message = existing ?? await CreateMessageCoreAsync(senderSessionUnit, action, clientMessageId,
@@ -546,12 +541,6 @@ public partial class MessageManager(
             //SessionKey = "",
 
         };
-        if (Config?.UseSnowflakeMessageId == true &&
-            !string.Equals(Config?.MessageIdMode, "RedisWatermark", StringComparison.OrdinalIgnoreCase))
-        {
-            var messageId = MessageIdGenerator.NextId();
-            message.SetId(messageId);
-        }
 
         message.SetShortId(shortId: ShortIdGenerator.Create());
 

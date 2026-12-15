@@ -114,7 +114,6 @@ public class ChatDomainModule : AbpModule
             options.DurableCallCenterDispatchEnabled = messages.GetValue<bool>(nameof(MessageOptions.DurableCallCenterDispatchEnabled));
             options.DurableDeveloperDispatchEnabled = messages.GetValue<bool>(nameof(MessageOptions.DurableDeveloperDispatchEnabled));
             options.ChangeSyncV2Enabled = messages.GetValue(nameof(MessageOptions.ChangeSyncV2Enabled), options.ChangeSyncV2Enabled);
-            options.UseSnowflakeMessageId = messages.GetValue(nameof(MessageOptions.UseSnowflakeMessageId), options.UseSnowflakeMessageId);
             options.MessageIdMode = messages[nameof(MessageOptions.MessageIdMode)] ?? options.MessageIdMode;
             options.EnableAsyncHotWindow = messages.GetValue(nameof(MessageOptions.EnableAsyncHotWindow), options.EnableAsyncHotWindow);
             options.StreamPartitionCount = messages.GetValue(nameof(MessageOptions.StreamPartitionCount), options.StreamPartitionCount);

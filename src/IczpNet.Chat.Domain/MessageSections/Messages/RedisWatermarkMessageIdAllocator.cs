@@ -108,10 +108,18 @@ return 1";
         for (var attempt = 1; attempt <= MaxAttempts; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var raw = (RedisResult[])await Database.ScriptEvaluateAsync(
-                AllocateIdsOnlyLua,
-                [GlobalIdStateKey],
-                [count]);
+            var evalResult = Database == null
+                ? null
+                : await Database.ScriptEvaluateAsync(
+                    AllocateIdsOnlyLua,
+                    [GlobalIdStateKey],
+                    [count]);
+            var raw = evalResult == null ? null : (RedisResult[])evalResult;
+            if (raw == null)
+            {
+                var directRange = await watermarkRepository.ReserveRangeAsync(IdWatermark.MessageIdKey, count, cancellationToken);
+                return (directRange.StartId, directRange.EndId);
+            }
 
             var status = raw[0].ToString();
             if (status == "OK")

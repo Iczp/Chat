@@ -17,6 +17,10 @@ namespace IczpNet.Chat.MessageSections.Messages;
 
 public sealed class HotStreamMessageEnvelope
 {
+    public bool Journaled { get; set; }
+    public ChatObjectTypeEnums? SenderType { get; set; }
+    public ChatObjectTypeEnums? ReceiverType { get; set; }
+    public string StoredContentJson { get; set; }
     public string Operation { get; set; } = "Insert"; // Insert | Rollback | SelfDelete
     public Guid? TenantId { get; set; }
     public Guid SessionId { get; set; }
@@ -151,6 +155,7 @@ public sealed class RabbitMqMessageStreamIngestor(
                         await slot.Channel.DisposeAsync();
                         slot.Channel = null;
                     }
+                    slot.Declared = false;
                     var conn = await GetConnectionAsync(cancellationToken);
                     slot.Channel = await conn.CreateChannelAsync(
                         new CreateChannelOptions(publisherConfirmationsEnabled: true, publisherConfirmationTrackingEnabled: true),
