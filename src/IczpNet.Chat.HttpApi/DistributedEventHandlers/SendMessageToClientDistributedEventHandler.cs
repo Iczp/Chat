@@ -1,5 +1,8 @@
-﻿using IczpNet.Chat.CommandPayloads;
+﻿using IczpNet.Chat.ChatHubs;
+using IczpNet.Chat.CommandPayloads;
 using IczpNet.Chat.Commands;
+using IczpNet.Chat.ConnectionPools;
+using IczpNet.Chat.Hosting;
 using Volo.Abp.Domain.Entities.Events;
 using Volo.Abp.EventBus;
 using System;
@@ -18,7 +21,11 @@ namespace IczpNet.Chat.DistributedEventHandlers;
 
 public class SendMessageToClientDistributedEventHandler(
     IMessageRecipientResolver recipientResolver,
-    ICancellationTokenProvider cancellationTokenProvider)
+    ICancellationTokenProvider cancellationTokenProvider,
+    ICallerContextManager callerContextManager,
+    ICurrentHosted currentHosted,
+    IRedisOverloadGuard redisOverloadGuard,
+    INodeDirectDeliverBus nodeDirectDeliverBus = null)
     : SendToClientDistributedEventHandler<SendMessageToClientDistributedEto>,
       ILocalEventHandler<EntityCreatedEventData<Message>>, ITransientDependency
 {
@@ -40,16 +47,18 @@ public class SendMessageToClientDistributedEventHandler(
         Logger.LogDebug("Entered realtime handler {Command} messageId={MessageId} seq={Seq}",
             eventData.Command, eventData.MessageId, eventData.Message?.SessionSeq);
         var waitStarted = Stopwatch.GetTimestamp();
-        Dictionary<string, List<CommandPayload.ScopeUnit>> recipients;
+        Dictionary<string, (string Host, List<CommandPayload.ScopeUnit> Scopes)> recipients;
         await ResolveGate.WaitAsync(cancellationTokenProvider.Token);
         var gateWaitMs = Stopwatch.GetElapsedTime(waitStarted).TotalMilliseconds;
         var resolveStarted = Stopwatch.GetTimestamp();
         try
         {
-            recipients = await recipientResolver.ResolveOnlineAsync(eventData, cancellationTokenProvider.Token);
+            recipients = await recipientResolver.ResolveOnlineWithHostsAsync(eventData, cancellationTokenProvider.Token);
+            redisOverloadGuard.RecordSuccess();
         }
         catch (Exception ex)
         {
+            redisOverloadGuard.TryRecordFailure(ex);
             Logger.LogError(ex, "ResolveOnlineAsync failed for {Command} messageId={MessageId} seq={Seq}",
                 eventData.Command, eventData.MessageId, eventData.Message?.SessionSeq);
             throw;
@@ -84,10 +93,140 @@ public class SendMessageToClientDistributedEventHandler(
 
         async Task DeliverAsync()
         {
-            // Group connections with identical Scopes so multi-device / shared-scope deliveries
-            // use HubContext.Clients.Clients(...) instead of per-connection round-trips.
+            var localDeliveries = new List<(string ConnectionId, CommandPayload Payload)>();
+            var remoteRecipients = new List<(string ConnectionId, string Host, List<CommandPayload.ScopeUnit> Scopes)>();
+            var payloadCache = new Dictionary<string, CommandPayload>();
+
+            CommandPayload GetOrCreatePayload(List<CommandPayload.ScopeUnit> scopes)
+            {
+                var key = BuildScopeKey(scopes);
+                if (!payloadCache.TryGetValue(key, out var payload))
+                {
+                    payload = new CommandPayload
+                    {
+                        Command = eventData.Command,
+                        Payload = eventData,
+                        Scopes = scopes
+                    };
+                    payloadCache[key] = payload;
+                }
+                return payload;
+            }
+
+            foreach (var (connectionId, (host, scopes)) in recipients)
+            {
+                if (callerContextManager.IsLocalConnection(connectionId))
+                {
+                    localDeliveries.Add((connectionId, GetOrCreatePayload(scopes)));
+                }
+                else
+                {
+                    remoteRecipients.Add((connectionId, host, scopes));
+                }
+            }
+
+            // 1. 本节点连接直接写本地 WebSocket（Clients.Client 命中本地连接表，零 Redis Backplane Pub/Sub）
+            if (localDeliveries.Count > 0)
+            {
+                await Parallel.ForEachAsync(
+                    localDeliveries,
+                    new ParallelOptions { MaxDegreeOfParallelism = 32 },
+                    async (item, _) =>
+                    {
+                        try
+                        {
+                            await HubContext.Clients.Client(item.ConnectionId).ReceivedMessage(item.Payload);
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.LogDebug(ex, "Local deliver {Command} for message {MessageId} to conn {ConnectionId} failed",
+                                eventData.Command, eventData.MessageId, item.ConnectionId);
+                        }
+                    });
+            }
+
+            if (remoteRecipients.Count == 0)
+            {
+                return;
+            }
+
+            // 2. 远端连接优先按 Host 路由至各节点专属队列 chat-api-v1.node.<Host>（Host 已随 ResolveOnlineWithHostsAsync 返回，零额外 Redis RTT）
+            var fallbackItems = new List<(string ConnectionId, List<CommandPayload.ScopeUnit> Scopes)>();
+            if (nodeDirectDeliverBus is { IsEnabled: true })
+            {
+                var byHost = new Dictionary<string, Dictionary<string, NodeDirectDeliverTarget>>(StringComparer.Ordinal);
+                foreach (var (connectionId, host, scopes) in remoteRecipients)
+                {
+                    if (string.IsNullOrWhiteSpace(host)
+                        || string.Equals(host, currentHosted.Name, StringComparison.Ordinal))
+                    {
+                        fallbackItems.Add((connectionId, scopes));
+                        continue;
+                    }
+
+                    if (!byHost.TryGetValue(host, out var scopeGroups))
+                    {
+                        scopeGroups = new Dictionary<string, NodeDirectDeliverTarget>(StringComparer.Ordinal);
+                        byHost[host] = scopeGroups;
+                    }
+
+                    var scopeKey = BuildScopeKey(scopes);
+                    if (!scopeGroups.TryGetValue(scopeKey, out var target))
+                    {
+                        target = new NodeDirectDeliverTarget { Scopes = scopes, ConnectionIds = [] };
+                        scopeGroups[scopeKey] = target;
+                    }
+                    target.ConnectionIds.Add(connectionId);
+                }
+
+                if (byHost.Count > 0)
+                {
+                    await Parallel.ForEachAsync(
+                        byHost,
+                        new ParallelOptions { MaxDegreeOfParallelism = 8 },
+                        async (kv, _) =>
+                        {
+                            var envelope = new NodeDirectDeliverEnvelope
+                            {
+                                Command = eventData.Command,
+                                Payload = eventData,
+                                Targets = kv.Value.Values.ToList()
+                            };
+                            try
+                            {
+                                await nodeDirectDeliverBus.PublishToHostAsync(kv.Key, envelope, cancellationTokenProvider.Token);
+                            }
+                            catch (Exception ex)
+                            {
+                                Logger.LogWarning(ex, "Node direct publish to host {Host} failed for message {MessageId}; falling back to Backplane.",
+                                    kv.Key, eventData.MessageId);
+                                foreach (var t in envelope.Targets)
+                                {
+                                    foreach (var cid in t.ConnectionIds)
+                                    {
+                                        lock (fallbackItems)
+                                        {
+                                            fallbackItems.Add((cid, t.Scopes));
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                }
+            }
+            else
+            {
+                fallbackItems.AddRange(remoteRecipients.Select(x => (x.ConnectionId, x.Scopes)));
+            }
+
+            if (fallbackItems.Count == 0)
+            {
+                return;
+            }
+
+            // 3. 兜底路径：无法确定 Host 的连接仍走 Backplane Clients.Clients 分组批推
             var groups = new Dictionary<string, (List<CommandPayload.ScopeUnit> Scopes, List<string> ConnectionIds)>();
-            foreach (var (connectionId, scopes) in recipients)
+            foreach (var (connectionId, scopes) in fallbackItems)
             {
                 var key = BuildScopeKey(scopes);
                 if (!groups.TryGetValue(key, out var entry))

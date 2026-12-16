@@ -14,6 +14,8 @@ public interface ICallerContextManager
 
     Task<bool> DisconnectedAsyncAsync(string connectionId);
 
+    bool IsLocalConnection(string connectionId);
+
     Task AbortDeviceSessionsAsync(Func<ClaimsPrincipal, bool> matches, string reason);
     Task AbortRevokedTokensAsync(IczpNet.OpenIddict.Tokens.TokenRevokedEto notice);
 

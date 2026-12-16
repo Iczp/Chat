@@ -22,6 +22,13 @@ public class MessageRecipientResolver(
     public async Task<Dictionary<string, List<CommandPayload.ScopeUnit>>> ResolveOnlineAsync(
         SendMessageToClientDistributedEto notification, CancellationToken cancellationToken = default)
     {
+        var withHosts = await ResolveOnlineWithHostsAsync(notification, cancellationToken);
+        return withHosts.ToDictionary(kv => kv.Key, kv => kv.Value.Scopes);
+    }
+
+    public async Task<Dictionary<string, (string Host, List<CommandPayload.ScopeUnit> Scopes)>> ResolveOnlineWithHostsAsync(
+        SendMessageToClientDistributedEto notification, CancellationToken cancellationToken = default)
+    {
         var message = notification.Message;
         var sessionId = message?.SessionId ?? notification.SessionId;
         if (!sessionId.HasValue || sessionId.Value == Guid.Empty ||
@@ -121,13 +128,17 @@ public class MessageRecipientResolver(
         return onlineUnits.Where(unit => allowed.Contains(unit.UnitId))
             .SelectMany(unit => devices[unit.OwnerId]
                 .Where(device => device.OwnerId == unit.OwnerId && !string.IsNullOrEmpty(device.ConnectionId))
-                .Select(device => (device.ConnectionId, unit.UnitId, unit.OwnerId)))
+                .Select(device => (device.ConnectionId, device.Host, unit.UnitId, unit.OwnerId)))
             .Distinct()
             .GroupBy(target => target.ConnectionId)
-            .ToDictionary(group => group.Key, group => group.Select(target => new CommandPayload.ScopeUnit
-            {
-                ChatObjectId = target.OwnerId,
-                SessionUnitId = target.UnitId
-            }).ToList());
+            .ToDictionary(
+                group => group.Key,
+                group => (
+                    Host: group.Select(x => x.Host).FirstOrDefault(h => !string.IsNullOrWhiteSpace(h)),
+                    Scopes: group.Select(target => new CommandPayload.ScopeUnit
+                    {
+                        ChatObjectId = target.OwnerId,
+                        SessionUnitId = target.UnitId
+                    }).ToList()));
     }
 }

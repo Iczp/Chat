@@ -228,7 +228,7 @@ return 1
         var ownerIds = connectionPool.ChatObjectIdList ?? [];
         foreach (var ownerId in ownerIds)
         {
-            HashSetIf(true, () => DeviceHashKey(ownerId), connectionPool.ConnectionId, $"{connectionPool.DeviceType}:{connectionPool.DeviceId}", batch: batch, expiry: CacheExpire);
+            HashSetIf(true, () => DeviceHashKey(ownerId), connectionPool.ConnectionId, DeviceElement.Create(connectionPool.DeviceType, connectionPool.DeviceId, connectionPool.Host), batch: batch, expiry: CacheExpire);
         }
 
     }
@@ -690,6 +690,41 @@ return 1
 
     public Task<KeyValuePair<string, ConnectionPoolCacheItem>[]> GetManyAsync(IEnumerable<string> connectionIds, CancellationToken token = default) => GetManyHashSetAsync<string, ConnectionPoolCacheItem>(connectionIds, ConnHashKey, token);
 
+    public async Task<Dictionary<string, string>> GetHostsByConnectionIdsAsync(IEnumerable<string> connectionIds, CancellationToken token = default)
+    {
+        var ids = connectionIds?
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (ids == null || ids.Count == 0)
+        {
+            return result;
+        }
+
+        var batch = Database.CreateBatch();
+        var hostField = (RedisValue)nameof(ConnectionPoolCacheItem.Host);
+        var tasks = ids.ToDictionary(id => id, id => batch.HashGetAsync(ConnHashKey(id), hostField), StringComparer.Ordinal);
+        batch.Execute();
+        await Task.WhenAll(tasks.Values);
+
+        foreach (var (id, task) in tasks)
+        {
+            var value = task.Result;
+            if (value.HasValue)
+            {
+                var host = value.ToString();
+                if (!string.IsNullOrWhiteSpace(host))
+                {
+                    result[id] = host;
+                }
+            }
+        }
+
+        return result;
+    }
+
     public async Task<bool> IsOnlineAsync(Guid userId, CancellationToken token = default)
     {
         var length = await Database.HashLengthAsync(UserConnKey(userId));
@@ -787,6 +822,7 @@ return 1
                     ConnectionId = v.Name.ToString(),
                     DeviceType = device.DeviceType,
                     DeviceId = device.DeviceId,
+                    Host = device.Host,
                 };
             }));
     }

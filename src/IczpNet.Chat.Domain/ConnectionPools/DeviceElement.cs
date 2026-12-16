@@ -5,10 +5,11 @@ namespace IczpNet.Chat.ConnectionPools;
 
 public readonly record struct DeviceElement(
     string DeviceType,
-    string DeviceId)
+    string DeviceId,
+    string Host = null)
 {
     public override string ToString()
-        => $"{DeviceType}:{DeviceId}";
+        => string.IsNullOrWhiteSpace(Host) ? $"{DeviceType}:{DeviceId}" : $"{DeviceType}:{DeviceId}:{Host}";
 
     /// <summary>
     /// 隐式转换，便于 Redis API 使用
@@ -16,9 +17,9 @@ public readonly record struct DeviceElement(
     public static implicit operator RedisValue(DeviceElement element)
         => element.ToString();
 
-    public static DeviceElement Create(string deviceType, string deviceId)
+    public static DeviceElement Create(string deviceType, string deviceId, string host = null)
     {
-        return new DeviceElement(deviceType, deviceId);
+        return new DeviceElement(deviceType, deviceId, host);
     }
 
     public static DeviceElement Parse(RedisValue element)
@@ -41,15 +42,15 @@ public readonly record struct DeviceElement(
         }
 
         var parts = value.ToString().Split(':');
-        if (parts.Length != 2)
+        if (parts.Length < 2 || parts.Length > 3)
         {
             return false;
         }
 
         var deviceType = parts[0];
         var deviceId = parts[1];
-
-        field = new DeviceElement(deviceType, deviceId);
+        var host = parts.Length == 3 ? parts[2] : null;
+        field = new DeviceElement(deviceType, deviceId, host);
         return true;
     }
 }

@@ -299,6 +299,11 @@ public interface IOnlineManager //: IConnectionPoolManager
     Task<(long OnlineUsers, long OnlineConnections)> GetOnlineCountsAsync(CancellationToken token = default);
 
     /// <summary>
+    /// 批量查询连接所属的节点 Host 名称（单次 Redis Batch 读取 Hash 字段 Host）
+    /// </summary>
+    Task<Dictionary<string, string>> GetHostsByConnectionIdsAsync(IEnumerable<string> connectionIds, CancellationToken token = default);
+
+    /// <summary>
     /// 清理 Redis ZSet 中已过期的在线用户、连接与设备残留记录
     /// </summary>
     Task<long> CleanupExpiredOnlineSlotsAsync(CancellationToken token = default);

@@ -41,6 +41,11 @@ public class CallerContextManager : ChatHubService, ICallerContextManager
         return Task.FromResult(result);
     }
 
+    public virtual bool IsLocalConnection(string connectionId)
+    {
+        return !string.IsNullOrEmpty(connectionId) && ConnectionIdToContextMap.ContainsKey(connectionId);
+    }
+
     public async Task AbortRevokedTokensAsync(TokenRevokedEto notice)
     {
         foreach (var caller in ConnectionIdToContextMap.Values)

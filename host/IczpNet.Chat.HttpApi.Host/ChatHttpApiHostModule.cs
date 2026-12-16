@@ -5,6 +5,8 @@ using IczpNet.Chat.IdentityUsers;
 using IczpNet.Chat.Middlewares;
 using IczpNet.Chat.MessageSections.Messages;
 using IczpNet.Chat.Medias;
+using IczpNet.Chat.DistributedEventHandlers;
+using IczpNet.Chat.Realtime;
 using IczpNet.Chat.Options;
 using IczpNet.Chat.MultiTenancy;
 using Microsoft.AspNetCore.Authentication.Cookies;
@@ -114,6 +116,8 @@ public class ChatHttpApiHostModule : AbpModule
             throw new System.InvalidOperationException("Durable realtime dispatch requires the SignalR Redis backplane.");
         }
         context.Services.AddConfiguredSignalRRedisBackplane(configuration, "chat");
+        context.Services.AddSingleton<INodeDirectDeliverBus, RabbitMqNodeDirectDeliverBus>();
+        context.Services.AddHostedService<NodeDirectDeliverWorker>();
         context.Services.AddHttpClient();
         Configure<ChatOverloadOptions>(configuration.GetSection(ChatOverloadOptions.SectionName));
         var overloadOptions = configuration.GetSection(ChatOverloadOptions.SectionName).Get<ChatOverloadOptions>() ?? new ChatOverloadOptions();
