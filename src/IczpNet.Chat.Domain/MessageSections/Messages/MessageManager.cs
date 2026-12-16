@@ -297,11 +297,17 @@ public partial class MessageManager(
                     if (!deleted.Contains(candidate.Id))
                     {
                         result.Add(candidate.Id);
-                        if (result.Count == maxResultCount) return result;
+                        if (result.Count == maxResultCount && !isDescending)
+                        {
+                            return await MergeHotWindowIdsAsync(unit, settings, lower, upper, maxResultCount, isDescending, result, token);
+                        }
                     }
                 }
                 // Continue from the last scanned candidate, never subtract/add one and never skip the extra boundary Id.
-                if (isDescending ? window.MinMessageId <= lower : window.MaxMessageId >= upper) return result;
+                if (isDescending ? window.MinMessageId <= lower : window.MaxMessageId >= upper)
+                {
+                    return await MergeHotWindowIdsAsync(unit, settings, lower, upper, maxResultCount, isDescending, result, token);
+                }
                 if (candidates.Count == 0) break;
                 if (isDescending) upper = candidates[^1].Id;
                 else lower = candidates[^1].Id;
@@ -314,7 +320,44 @@ public partial class MessageManager(
         if (lower < upper && result.Count < maxResultCount)
             result.AddRange(await Repository.GetVisibleIdsAsync(unit.Id, lower, upper,
                 maxResultCount - result.Count, isDescending, token));
-        return result;
+        return await MergeHotWindowIdsAsync(unit, settings, lower, upper, maxResultCount, isDescending, result, token);
+    }
+
+    private async Task<List<long>> MergeHotWindowIdsAsync(
+        SessionUnitCacheItem unit,
+        SessionUnitSettingCacheItem settings,
+        long lower,
+        long upper,
+        int maxResultCount,
+        bool isDescending,
+        List<long> baseIds,
+        CancellationToken token)
+    {
+        if (Config?.EnableAsyncHotWindow != true || !unit.SessionId.HasValue || maxResultCount <= 0)
+            return baseIds;
+
+        var hotStore = LazyServiceProvider.LazyGetService<IHotMessageWindowStore>();
+        if (hotStore == null) return baseIds;
+
+        var wm = await hotStore.GetWatermarkAsync(unit.SessionId.Value, token);
+        if (!wm.Exists || wm.MaxSeq <= wm.FlushedSeq) return baseIds;
+
+        var hotItems = await hotStore.GetHotRangeAsync(unit.SessionId.Value, wm.FlushedSeq + 1, wm.MaxSeq, token);
+        if (hotItems.Count == 0) return baseIds;
+
+        var hotIds = hotItems.Values
+            .Where(m => m.Id > lower && m.Id < upper && !m.IsRollbacked &&
+                        (!m.IsPrivate || m.SenderSessionUnitId == unit.Id || m.ReceiverSessionUnitId == unit.Id) &&
+                        (!settings.StartMessageId.HasValue || m.Id >= settings.StartMessageId.Value) &&
+                        (!settings.EndMessageId.HasValue || m.Id <= settings.EndMessageId.Value))
+            .Select(m => m.Id)
+            .ToList();
+        if (hotIds.Count == 0) return baseIds;
+
+        var merged = baseIds.Concat(hotIds).Distinct();
+        return (isDescending ? merged.OrderByDescending(id => id) : merged.OrderBy(id => id))
+            .Take(maxResultCount)
+            .ToList();
     }
 
     private static SessionMessageWindowCacheItem SelectReadWindow(SessionMessageWindowCacheItem recent,
