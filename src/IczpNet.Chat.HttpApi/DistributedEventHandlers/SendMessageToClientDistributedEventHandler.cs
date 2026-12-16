@@ -84,28 +84,54 @@ public class SendMessageToClientDistributedEventHandler(
 
         async Task DeliverAsync()
         {
-            // Bound concurrent SignalR Redis Backplane PUBLISH calls to prevent outbound buffer spikes (e.g. >20MB).
-            await Parallel.ForEachAsync(
-                recipients,
-                new ParallelOptions { MaxDegreeOfParallelism = 4 },
-                async (recipient, _) =>
+            // Group connections with identical Scopes so multi-device / shared-scope deliveries
+            // use HubContext.Clients.Clients(...) instead of per-connection round-trips.
+            var groups = new Dictionary<string, (List<CommandPayload.ScopeUnit> Scopes, List<string> ConnectionIds)>();
+            foreach (var (connectionId, scopes) in recipients)
+            {
+                var key = BuildScopeKey(scopes);
+                if (!groups.TryGetValue(key, out var entry))
                 {
-                    var (connectionId, scopes) = recipient;
+                    entry = (scopes, []);
+                    groups[key] = entry;
+                }
+                entry.ConnectionIds.Add(connectionId);
+            }
+
+            var batches = groups.Values
+                .SelectMany(g => g.ConnectionIds.Chunk(64).Select(chunk => (g.Scopes, ConnectionIds: (IReadOnlyList<string>)chunk)))
+                .ToList();
+
+            await Parallel.ForEachAsync(
+                batches,
+                new ParallelOptions { MaxDegreeOfParallelism = 16 },
+                async (batch, _) =>
+                {
                     try
                     {
-                        await HubContext.Clients.Client(connectionId).ReceivedMessage(new CommandPayload
+                        await HubContext.Clients.Clients(batch.ConnectionIds).ReceivedMessage(new CommandPayload
                         {
                             Command = eventData.Command,
                             Payload = eventData,
-                            Scopes = scopes
+                            Scopes = batch.Scopes
                         });
                     }
                     catch (Exception ex)
                     {
-                        Logger.LogWarning(ex, "Deliver {Command} for message {MessageId} to connection {ConnectionId} failed",
-                            eventData.Command, eventData.MessageId, connectionId);
+                        Logger.LogWarning(ex, "Deliver {Command} for message {MessageId} to {Count} connections failed",
+                            eventData.Command, eventData.MessageId, batch.ConnectionIds.Count);
                     }
                 });
+        }
+
+        static string BuildScopeKey(List<CommandPayload.ScopeUnit> scopes)
+        {
+            if (scopes == null || scopes.Count == 0) return string.Empty;
+            if (scopes.Count == 1 && scopes[0].Extra == null)
+            {
+                return $"{scopes[0].ChatObjectId}:{scopes[0].SessionUnitId}";
+            }
+            return System.Text.Json.JsonSerializer.Serialize(scopes);
         }
 
         Logger.LogDebug("Delivered {Command} for message {MessageId} to {Count} connections",
