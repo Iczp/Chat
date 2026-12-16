@@ -32,4 +32,9 @@ public class ConnectionOptions
     /// </summary>
     public bool IsEnableExclusiveStatSession{ get; set; } = false;
 
+    /// <summary>
+    /// 上下线广播（FriendOnline / FriendOffline）时是否强制回源加载冷账号好友缓存；
+    /// 关闭时仅读取已存在的 Redis 好友缓存，避免大规模并发上线时触发缓存雪崩。
+    /// </summary>
+    public bool PreloadFriendsOnPresence { get; set; } = false;
 }

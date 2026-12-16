@@ -32,22 +32,25 @@ public class ConnectedDistributedEventHandler(IUnitOfWorkManager unitOfWorkManag
 
         //var deviceTypes = userConnList.Select(x => x.DeviceType).Distinct().ToList();
 
-        // 发送到其他客户端
-        await SendToUserAsync(eventData.UserId.Value, new CommandPayload()
+        try
         {
-            AppUserId = eventData.UserId,
-            Scopes = [],
-            Command = CommandConsts.MeOnline,
-            Payload = eventData,
-            //Payload = new MeOnlinePayload()
-            //{
-            //    Current = eventData.ConnectionId,
-            //    Connections = userConnList,
-            //},
-        });
+            // 发送到其他客户端
+            await SendToUserAsync(eventData.UserId.Value, new CommandPayload()
+            {
+                AppUserId = eventData.UserId,
+                Scopes = [],
+                Command = CommandConsts.MeOnline,
+                Payload = eventData,
+            });
 
-        // 发送到我的朋友 
-        await SendToFriendsAsync(eventData.UserId.Value, CommandConsts.FriendOnline, eventData);
+            // 发送到我的朋友 
+            await SendToFriendsAsync(eventData.UserId.Value, CommandConsts.FriendOnline, eventData);
+        }
+        catch (System.Exception ex)
+        {
+            // 上线状态属于瞬态通知，异常时记录日志并 ACK，避免 RabbitMQ 无限重投引发风暴
+            Logger.LogWarning(ex, "[ConnectedDistributedEventHandler] Presence push failed for UserId={UserId}, ConnId={ConnectionId}", eventData.UserId, eventData.ConnectionId);
+        }
 
         await uow.CompleteAsync();
     }

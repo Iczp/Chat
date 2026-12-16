@@ -26,17 +26,25 @@ public class DisconnectedDistributedEventHandler(IUnitOfWorkManager unitOfWorkMa
         // 分布式事件要开启工作单元
         using var uow = UnitOfWorkManager.Begin();
 
-        // 发送到用户其他客户端
-        await SendToUserAsync(eventData.UserId.Value, new CommandPayload()
+        try
         {
-            AppUserId = eventData.UserId,
-            Scopes = [],
-            Command = CommandConsts.MeOffline,
-            Payload = eventData,
-        });
+            // 发送到用户其他客户端
+            await SendToUserAsync(eventData.UserId.Value, new CommandPayload()
+            {
+                AppUserId = eventData.UserId,
+                Scopes = [],
+                Command = CommandConsts.MeOffline,
+                Payload = eventData,
+            });
 
-        // 发送到用户的朋友 
-        await SendToFriendsAsync(eventData.UserId.Value , CommandConsts.FriendOffline, eventData);
+            // 发送到用户的朋友 
+            await SendToFriendsAsync(eventData.UserId.Value , CommandConsts.FriendOffline, eventData);
+        }
+        catch (System.Exception ex)
+        {
+            // 下线状态属于瞬态通知，异常时记录日志并 ACK，避免 RabbitMQ 无限重投引发风暴
+            Logger.LogWarning(ex, "[DisconnectedDistributedEventHandler] Presence push failed for UserId={UserId}, ConnId={ConnectionId}", eventData.UserId, eventData.ConnectionId);
+        }
 
         // 提交工作单元
         await uow.CompleteAsync();

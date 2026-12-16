@@ -1103,8 +1103,10 @@ return 1";
 
     public async Task<Dictionary<long, IEnumerable<string>>> GetOnlineFriendsConnectionIdsAsync(List<long> ownerIds)
     {
-        // ownerId -> friends
-        var friendsMap = await LoadFriendsMapAsync(ownerIds);
+        // ownerId -> friends (上线/下线瞬态广播默认只读已预热的好友缓存，避免冷启动并发上线触发回源写缓存风暴)
+        var friendsMap = Config.PreloadFriendsOnPresence
+            ? await LoadFriendsMapAsync(ownerIds)
+            : await SessionUnitCacheManager.GetFriendsElementAsync(ownerIds);
 
         // 所有朋友 这里应该 DestinationId 而不是 OwnerId
         var friendIds = friendsMap
