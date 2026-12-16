@@ -37,11 +37,16 @@ public class DisconnectedDistributedEventHandler(IUnitOfWorkManager unitOfWorkMa
                 Payload = eventData,
             });
 
-            // 发送到用户的朋友 
-            await SendToFriendsAsync(eventData.UserId.Value , CommandConsts.FriendOffline, eventData);
+            // 发送到用户的朋友（过载降级期间自动跳过）
+            if (!RedisOverloadGuard.IsSheddingActive)
+            {
+                await SendToFriendsAsync(eventData.UserId.Value , CommandConsts.FriendOffline, eventData);
+            }
+            RedisOverloadGuard.RecordSuccess();
         }
         catch (System.Exception ex)
         {
+            RedisOverloadGuard.TryRecordFailure(ex);
             // 下线状态属于瞬态通知，异常时记录日志并 ACK，避免 RabbitMQ 无限重投引发风暴
             Logger.LogWarning(ex, "[DisconnectedDistributedEventHandler] Presence push failed for UserId={UserId}, ConnId={ConnectionId}", eventData.UserId, eventData.ConnectionId);
         }

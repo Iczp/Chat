@@ -26,6 +26,7 @@ public class OnlineManager : RedisService, IOnlineManager//, IHostedService
     public ICurrentHosted CurrentHosted => LazyServiceProvider.LazyGetRequiredService<ICurrentHosted>();
     public IJsonSerializer JsonSerializer => LazyServiceProvider.LazyGetRequiredService<IJsonSerializer>();
     public IConnectionStatManager ConnectionStatManager => LazyServiceProvider.LazyGetRequiredService<IConnectionStatManager>();
+    public IRedisOverloadGuard RedisOverloadGuard => LazyServiceProvider.LazyGetRequiredService<IRedisOverloadGuard>();
     protected override TimeSpan? CacheExpire => TimeSpan.FromSeconds(ConnectionOptions.Value.ConnectionCacheExpirationSeconds);
     protected virtual string Prefix => $"{Options.Value.KeyPrefix}{ConnectionOptions.Value.AllConnectionsCacheKey}:";
 
@@ -1103,6 +1104,11 @@ return 1";
 
     public async Task<Dictionary<long, IEnumerable<string>>> GetOnlineFriendsConnectionIdsAsync(List<long> ownerIds)
     {
+        if (RedisOverloadGuard.IsSheddingActive)
+        {
+            return [];
+        }
+
         // ownerId -> friends (上线/下线瞬态广播默认只读已预热的好友缓存，避免冷启动并发上线触发回源写缓存风暴)
         var friendsMap = Config.PreloadFriendsOnPresence
             ? await LoadFriendsMapAsync(ownerIds)

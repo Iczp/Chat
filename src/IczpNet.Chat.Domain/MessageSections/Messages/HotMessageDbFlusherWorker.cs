@@ -144,6 +144,51 @@ public sealed class HotMessageDbFlusherWorker(
     private async Task FlushSessionBatchAsync(Guid sessionId, List<HotStreamMessageEnvelope> envelopes, CancellationToken token)
     {
         var ordered = envelopes.OrderBy(x => x.SessionSeq).ToList();
+        try
+        {
+            await FlushSessionBatchCoreAsync(sessionId, ordered, token);
+        }
+        catch (Exception ex) when (IsDuplicateKeyException(ex))
+        {
+            logger.LogWarning(
+                ex,
+                "HotMessageDbFlusherWorker detected duplicate key in batch for SessionId={SessionId} (Count={Count}); falling back to item-by-item idempotent flush.",
+                sessionId,
+                ordered.Count);
+
+            foreach (var env in ordered)
+            {
+                try
+                {
+                    await FlushSessionBatchCoreAsync(sessionId, [env], token);
+                }
+                catch (Exception itemEx) when (IsDuplicateKeyException(itemEx))
+                {
+                    logger.LogDebug(
+                        "Skipping already persisted hot message Id={MessageId}, SessionSeq={SessionSeq}, SessionId={SessionId}.",
+                        env.MessageId,
+                        env.SessionSeq,
+                        sessionId);
+                }
+            }
+        }
+    }
+
+    private static bool IsDuplicateKeyException(Exception ex)
+    {
+        for (var current = ex; current != null; current = current.InnerException)
+        {
+            var numberProp = current.GetType().GetProperty("Number");
+            if (numberProp?.GetValue(current) is int number && (number == 2627 || number == 2601))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private async Task FlushSessionBatchCoreAsync(Guid sessionId, List<HotStreamMessageEnvelope> ordered, CancellationToken token)
+    {
         using var scope = serviceScopeFactory.CreateScope();
         var sp = scope.ServiceProvider;
         using var tenant = sp.GetRequiredService<ICurrentTenant>().Change(ordered[0].TenantId);

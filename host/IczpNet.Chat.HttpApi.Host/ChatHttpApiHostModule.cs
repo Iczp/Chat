@@ -20,6 +20,8 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi;
+using Microsoft.AspNetCore.RateLimiting;
+using System.Threading.RateLimiting;
 using StackExchange.Redis;
 using System;
 using System.Collections.Generic;
@@ -113,6 +115,60 @@ public class ChatHttpApiHostModule : AbpModule
         }
         context.Services.AddConfiguredSignalRRedisBackplane(configuration, "chat");
         context.Services.AddHttpClient();
+        Configure<ChatOverloadOptions>(configuration.GetSection(ChatOverloadOptions.SectionName));
+        var overloadOptions = configuration.GetSection(ChatOverloadOptions.SectionName).Get<ChatOverloadOptions>() ?? new ChatOverloadOptions();
+        if (overloadOptions.EnableRateLimiting)
+        {
+            context.Services.AddRateLimiter(limiterOptions =>
+            {
+                limiterOptions.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+                limiterOptions.OnRejected = async (rejectedContext, cancellationToken) =>
+                {
+                    rejectedContext.HttpContext.Response.Headers.RetryAfter = "2";
+                    rejectedContext.HttpContext.Response.ContentType = "application/json; charset=utf-8";
+                    await rejectedContext.HttpContext.Response.WriteAsJsonAsync(new
+                    {
+                        error = new
+                        {
+                            code = "OverloadProtection:RateLimitExceeded",
+                            message = "服务繁忙，请稍后重试"
+                        }
+                    }, cancellationToken);
+                };
+
+                limiterOptions.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
+                {
+                    var path = httpContext.Request.Path.Value ?? string.Empty;
+                    if (path.StartsWith("/api/chat/message-sender/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return RateLimitPartition.GetConcurrencyLimiter(
+                            "chat-send",
+                            _ => new ConcurrencyLimiterOptions
+                            {
+                                PermitLimit = Math.Max(1, overloadOptions.SendMessageConcurrencyLimit),
+                                QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                                QueueLimit = Math.Max(0, overloadOptions.SendMessageQueueLimit)
+                            });
+                    }
+
+                    if (path.StartsWith("/api/chat/message/history", StringComparison.OrdinalIgnoreCase)
+                        || path.StartsWith("/api/chat/session-unit-cache/", StringComparison.OrdinalIgnoreCase)
+                        || path.StartsWith("/api/chat/online/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return RateLimitPartition.GetConcurrencyLimiter(
+                            "chat-query",
+                            _ => new ConcurrencyLimiterOptions
+                            {
+                                PermitLimit = Math.Max(1, overloadOptions.QueryConcurrencyLimit),
+                                QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                                QueueLimit = Math.Max(0, overloadOptions.QueryQueueLimit)
+                            });
+                    }
+
+                    return RateLimitPartition.GetNoLimiter("default");
+                });
+            });
+        }
         Configure<IczpNet.Chat.Calls.LiveKitOptions>(configuration.GetSection(IczpNet.Chat.Calls.LiveKitOptions.SectionName));
         Configure<MessageOptions>(options =>
         {
@@ -503,6 +559,11 @@ public class ChatHttpApiHostModule : AbpModule
         app.UseStaticFiles();
         app.UseRouting();
         app.UseCors();
+        var overloadConfig = context.GetConfiguration().GetSection(ChatOverloadOptions.SectionName).Get<ChatOverloadOptions>() ?? new ChatOverloadOptions();
+        if (overloadConfig.EnableRateLimiting)
+        {
+            app.UseRateLimiter();
+        }
         app.UseCookiePolicy();
         app.UseAuthentication();
         if (MultiTenancyConsts.IsEnabled)
