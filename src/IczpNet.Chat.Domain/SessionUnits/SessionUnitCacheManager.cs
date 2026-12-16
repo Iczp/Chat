@@ -1442,8 +1442,8 @@ return 1";
     }
 
     private const int IncrementBatchSize = 512;
-    private const int LargeGroupCoalesceWindowMs = 50;
-    private const int LargeGroupMaxCoalescedMessages = 32;
+    private const int LargeGroupCoalesceWindowMs = 100;
+    private const int LargeGroupMaxCoalescedMessages = 64;
     private static readonly SemaphoreSlim LargeGroupWrites = new(1, 1);
     private static readonly ConcurrentDictionary<Guid, LargeGroupCoalescer> LargeGroupCoalescers = new();
 
