@@ -1427,16 +1427,21 @@ return 1";
     {
         ArgumentNullException.ThrowIfNull(message);
 
-        var members = (await GetRawMembersAsync(message.SessionId)).ToList();
-        if (members.Count == 0) return;
+        // Use O(1) ZCARD before coalescing so 32+ concurrent large-group deliveries
+        // do not flood Redis with redundant 5,803-member ZREVRANGEBYSCORE payloads.
+        var memberCount = await Database.SortedSetLengthAsync(SessionMembersSetKey(message.SessionId));
+        if (memberCount == 0) return;
 
         // Large groups (>512 members) coalesce concurrent increments within a short window
         // so bursts of N messages perform 1 Redis pass instead of N * members.Count writes.
-        if (members.Count > IncrementBatchSize)
+        if (memberCount > IncrementBatchSize)
         {
             await EnqueueLargeGroupIncrementAsync(message, reminderIds ?? [], followerIds ?? []);
             return;
         }
+
+        var members = (await GetRawMembersAsync(message.SessionId)).ToList();
+        if (members.Count == 0) return;
 
         await IncrementCoalescedMembersAsync([(message, reminderIds ?? [], followerIds ?? [])], members);
     }

@@ -197,6 +197,7 @@ public class ChatBackgroundWorkerModule : AbpModule
         })));
         if (!consumerOnly) context.Services.AddHostedService<AiRunDispatcher>();
         context.Services.AddHostedService<IczpNet.Chat.MessageSections.Messages.HotMessageDbFlusherWorker>();
+        context.Services.AddHostedService<IczpNet.Chat.SessionUnits.BadgeIncrementWorker>();
     }
 
     private static (int Width, int Height) ParseSize(string value, (int Width, int Height) fallback)

@@ -236,6 +236,12 @@ public class MessageSentDistributedEventHandler(
     /// <returns></returns>
     protected async Task<bool> BatchIncrementForCacheAsync(MessageCacheItem message, List<Guid> reminderIdList, List<Guid> followerIdList)
     {
+        var badgeQueue = LazyServiceProvider.LazyGetService<IBadgeIncrementQueue>();
+        if (badgeQueue != null)
+        {
+            await badgeQueue.EnqueueAsync(message, reminderIdList, followerIdList);
+            return true;
+        }
         await SessionUnitCacheManager.BatchIncrementAsync(message, reminderIds: reminderIdList, followerIds: followerIdList);
         return true;
     }
