@@ -156,10 +156,13 @@ public sealed class HotMessageDbFlusherWorker(
         var settingRepo = sp.GetRequiredService<ISessionUnitSettingRepository>();
 
         var ids = ordered.Select(b => b.MessageId).ToArray();
-        var existing = (await repo.GetListAsync(
-            x => x.SessionId == sessionId && ids.Contains(x.Id),
+        var seqs = ordered.Select(b => b.SessionSeq).Distinct().ToArray();
+        var existingRows = await repo.GetListAsync(
+            x => x.SessionId == sessionId && (ids.Contains(x.Id) || seqs.Contains(x.SessionSeq)),
             includeDetails: false,
-            cancellationToken: token)).ToDictionary(x => x.Id);
+            cancellationToken: token);
+        var existingIds = existingRows.Select(x => x.Id).ToHashSet();
+        var existingSeqs = existingRows.Select(x => x.SessionSeq).ToHashSet();
 
         var toInsert = new List<Message>(ordered.Count);
         var maxSeq = 0L;
@@ -172,9 +175,11 @@ public sealed class HotMessageDbFlusherWorker(
                 maxSeq = env.SessionSeq;
                 lastId = env.MessageId;
             }
-            if (!existing.ContainsKey(env.MessageId))
+            if (!existingIds.Contains(env.MessageId) && !existingSeqs.Contains(env.SessionSeq))
             {
                 toInsert.Add(Message.RestoreHotMessage(env));
+                existingIds.Add(env.MessageId);
+                existingSeqs.Add(env.SessionSeq);
             }
         }
 
