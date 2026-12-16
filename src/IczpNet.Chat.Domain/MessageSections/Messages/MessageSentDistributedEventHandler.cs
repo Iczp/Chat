@@ -103,23 +103,26 @@ public class MessageSentDistributedEventHandler(
 
             Logger.LogWarning("After UOW: MessageId={Id}", eventData.Id);
 
-            // 解决“事务提交可见性延迟”问题（即 onUnitOfWorkComplete 为 true 但数据库还没查到）
-            var message = await FindWithRetryAsync(eventData.Id);
-
-            if (message == null)
-            {
-                Logger.LogError("Message is Null: MessageId={Id}", eventData.Id);
-                return;
-            }
-
-            Logger.LogWarning("MessageRepository.GetAsync: MessageId={Id}", message.Id);
-
-            var messageCacheItem = await MessageManager.GetCacheAsync(eventData.Id)
-                ?? (await MessageManager.GetOrAddManyCacheAsync([eventData.Id])).FirstOrDefault().Value;
+            // 优先从 Redis MessageCache 命中，避免异步热窗模式下阻塞等待 SQL Server 落库
+            var messageCacheItem = await MessageManager.GetCacheAsync(eventData.Id);
             if (messageCacheItem == null)
             {
-                Logger.LogError("MessageCacheItem is Null after GetOrAddManyCacheAsync: MessageId={Id}", eventData.Id);
-                return;
+                var message = await FindWithRetryAsync(eventData.Id);
+                if (message == null)
+                {
+                    Logger.LogError("Message is Null: MessageId={Id}", eventData.Id);
+                    return;
+                }
+
+                Logger.LogWarning("MessageRepository.GetAsync: MessageId={Id}", message.Id);
+
+                messageCacheItem = await MessageManager.GetCacheAsync(eventData.Id)
+                    ?? (await MessageManager.GetOrAddManyCacheAsync([eventData.Id])).FirstOrDefault().Value;
+                if (messageCacheItem == null)
+                {
+                    Logger.LogError("MessageCacheItem is Null after GetOrAddManyCacheAsync: MessageId={Id}", eventData.Id);
+                    return;
+                }
             }
 
             // 优先推送消息到客户端分布式事件，避免被后续数百人角标/统计计算阻塞实时到达延时

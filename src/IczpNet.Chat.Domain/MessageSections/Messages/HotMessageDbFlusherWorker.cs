@@ -76,7 +76,7 @@ public sealed class HotMessageDbFlusherWorker(
 
                 var conn = await streamIngestor.GetConnectionAsync(token);
                 await using var channel = await conn.CreateChannelAsync(cancellationToken: token);
-                await channel.QueueDeclareAsync(
+                var declareOk = await channel.QueueDeclareAsync(
                     stream,
                     durable: true,
                     exclusive: false,
@@ -84,6 +84,8 @@ public sealed class HotMessageDbFlusherWorker(
                     arguments: new Dictionary<string, object> { ["x-queue-type"] = "stream", ["x-max-age"] = "1D" },
                     cancellationToken: token);
                 await channel.BasicQosAsync(0, 64, false, token);
+                logger.LogInformation("Subscribed to stream {Stream} at offset {Offset} (messages={Count}).",
+                    stream, start?.ToString() ?? "first", declareOk.MessageCount);
 
                 var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 channel.ChannelShutdownAsync += (_, _) => { stopped.TrySetResult(); return Task.CompletedTask; };
@@ -147,6 +149,7 @@ public sealed class HotMessageDbFlusherWorker(
         using var tenant = sp.GetRequiredService<ICurrentTenant>().Change(ordered[0].TenantId);
         using var uow = sp.GetRequiredService<IUnitOfWorkManager>().Begin(requiresNew: true, isTransactional: true);
         uow.Items[PublishDistributedEventForMessageCreatedLocalEventHandler.DeferOutboxFlushItemKey] = true;
+        uow.Items[PublishDistributedEventForMessageCreatedLocalEventHandler.SkipMessageSentPublishItemKey] = true;
 
         var repo = sp.GetRequiredService<IMessageRepository>();
         var sessionRepo = sp.GetRequiredService<ISessionRepository>();

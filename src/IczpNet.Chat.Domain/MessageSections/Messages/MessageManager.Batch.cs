@@ -394,6 +394,19 @@ public partial class MessageManager
                 SessionMaxMessageIdCache.SetAsync(new SessionMaxMessageIdCacheKey(sessionId),
                     new SessionMaxMessageIdCacheItem { MaxMessageId = last.Id }, hideErrors: null, token: cacheToken),
                 Task.WhenAll(senderLatest.Select(x => SessionUnitCacheManager.UpdateLastMessageAsync(x.Sender, x.Message))));
+
+            var publishTime = Clock.Now;
+            await Task.WhenAll(items.Select(x => DistributedEventBus.PublishAsync(
+                new MessageSentEto
+                {
+                    Id = x.Message.Id,
+                    ReminderIdList = [.. x.Message.MessageReminderList.Select(r => r.SessionUnitId)],
+                    FollowerIdList = [.. x.Message.MessageFollowerList.Select(f => f.SessionUnitId)],
+                    HostName = CurrentHosted.Name,
+                    PublishTime = publishTime
+                },
+                onUnitOfWorkComplete: false,
+                useOutbox: false)));
         }
         catch (Exception ex) when (ownedUnit != null)
         {

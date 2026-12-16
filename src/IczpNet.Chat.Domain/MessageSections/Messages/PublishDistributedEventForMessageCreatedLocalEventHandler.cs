@@ -37,6 +37,7 @@ public class PublishDistributedEventForMessageCreatedLocalEventHandler(
     public IDistributedEventBus DistributedEventBus { get; } = distributedEventBus;
 
     public const string DeferOutboxFlushItemKey = "Chat:MessageBatch:DeferOutboxFlush";
+    public const string SkipMessageSentPublishItemKey = "Chat:MessageBatch:SkipMessageSentPublish";
 
     protected string HandlerName => $"[{nameof(PublishDistributedEventForMessageCreatedLocalEventHandler)}]";
 
@@ -118,7 +119,12 @@ public class PublishDistributedEventForMessageCreatedLocalEventHandler(
                 onUnitOfWorkComplete: stageOnComplete, useOutbox: true);
         }
 
-        await DistributedEventBus.PublishAsync(eventData, onUnitOfWorkComplete, useOutbox);
+        var skipMessageSent = unitOfWorkManager.Current?.Items.TryGetValue(SkipMessageSentPublishItemKey, out var skipFlag) == true &&
+            skipFlag is true;
+        if (!skipMessageSent)
+        {
+            await DistributedEventBus.PublishAsync(eventData, onUnitOfWorkComplete, useOutbox);
+        }
 
         if (Logger.IsEnabled(LogLevel.Debug))
         {

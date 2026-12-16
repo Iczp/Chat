@@ -83,8 +83,8 @@ public class MessageRecipientResolver(
         var isLiveNewMessage = (command == CommandConsts.MessageCreated || command == CommandConsts.MessageForwarded)
             && message != null
             && message.CreationTime != default
-            && (Math.Abs((DateTime.Now - message.CreationTime).TotalSeconds) < 60
-                || Math.Abs((DateTime.UtcNow - message.CreationTime).TotalSeconds) < 60);
+            && (Math.Abs((DateTime.Now - message.CreationTime).TotalSeconds) < 300
+                || Math.Abs((DateTime.UtcNow - message.CreationTime).TotalSeconds) < 300);
         if (isLiveNewMessage)
         {
             if (message.IsRollbacked || message.RollbackTime.HasValue)
