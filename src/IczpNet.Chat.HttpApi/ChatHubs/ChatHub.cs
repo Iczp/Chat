@@ -262,13 +262,7 @@ public class ChatHub(
             return ticks;
         }
 
-        var connection = await ConnectionPoolManager.UpdateActiveTimeAsync(Context.ConnectionId);
-
-        if (connection != null)
-        {
-            var activedEto = ObjectMapper.Map<ConnectionPoolCacheItem, ActivedEto>(connection);
-            await DistributedEventBus.PublishAsync(activedEto, onUnitOfWorkComplete: false);
-        }
+        await ConnectionPoolManager.UpdateActiveTimeAsync(Context.ConnectionId);
 
         await OnlineManager.UpdateActiveTimeAsync(Context.ConnectionId);
         if (CurrentUser.Id.HasValue)

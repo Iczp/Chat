@@ -1430,30 +1430,172 @@ return 1";
         var members = (await GetRawMembersAsync(message.SessionId)).ToList();
         if (members.Count == 0) return;
 
-        // Local backpressure only. The event handler retains the distributed message lock.
-        var large = members.Count > IncrementBatchSize;
-        if (large) await LargeGroupWrites.WaitAsync();
-        try
+        // Large groups (>512 members) coalesce concurrent increments within a short window
+        // so bursts of N messages perform 1 Redis pass instead of N * members.Count writes.
+        if (members.Count > IncrementBatchSize)
         {
-            await IncrementMembersAsync(message, reminderIds, followerIds, members);
+            await EnqueueLargeGroupIncrementAsync(message, reminderIds ?? [], followerIds ?? []);
+            return;
         }
-        finally
-        {
-            if (large) LargeGroupWrites.Release();
-        }
+
+        await IncrementCoalescedMembersAsync([(message, reminderIds ?? [], followerIds ?? [])], members);
     }
 
     private const int IncrementBatchSize = 512;
+    private const int LargeGroupCoalesceWindowMs = 50;
+    private const int LargeGroupMaxCoalescedMessages = 32;
     private static readonly SemaphoreSlim LargeGroupWrites = new(1, 1);
+    private static readonly ConcurrentDictionary<Guid, LargeGroupCoalescer> LargeGroupCoalescers = new();
 
-    private async Task IncrementMembersAsync(MessageCacheItem message, List<Guid> reminderIds,
-        List<Guid> followerIds, List<KeyValuePair<SessionUnitElement, MemberScore>> members)
+    private sealed record CoalescedIncrementRequest(
+        MessageCacheItem Message,
+        List<Guid> ReminderIds,
+        List<Guid> FollowerIds,
+        TaskCompletionSource Completion);
+
+    private sealed class LargeGroupCoalescer
     {
+        public object Sync { get; } = new();
+        public List<CoalescedIncrementRequest> Pending { get; } = [];
+        public bool Flushing { get; set; }
+    }
+
+    private Task EnqueueLargeGroupIncrementAsync(MessageCacheItem message, List<Guid> reminderIds, List<Guid> followerIds)
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var coalescer = LargeGroupCoalescers.GetOrAdd(message.SessionId, _ => new LargeGroupCoalescer());
+        var startFlusher = false;
+        lock (coalescer.Sync)
+        {
+            coalescer.Pending.Add(new CoalescedIncrementRequest(message, reminderIds, followerIds, tcs));
+            if (!coalescer.Flushing)
+            {
+                coalescer.Flushing = true;
+                startFlusher = true;
+            }
+        }
+        if (startFlusher)
+        {
+            _ = FlushLargeGroupLoopAsync(message.SessionId, coalescer);
+        }
+        return tcs.Task;
+    }
+
+    private async Task FlushLargeGroupLoopAsync(Guid sessionId, LargeGroupCoalescer coalescer)
+    {
+        while (true)
+        {
+            await Task.Delay(LargeGroupCoalesceWindowMs).ConfigureAwait(false);
+            List<CoalescedIncrementRequest> batch;
+            lock (coalescer.Sync)
+            {
+                if (coalescer.Pending.Count == 0)
+                {
+                    coalescer.Flushing = false;
+                    LargeGroupCoalescers.TryRemove(new KeyValuePair<Guid, LargeGroupCoalescer>(sessionId, coalescer));
+                    return;
+                }
+                var take = Math.Min(coalescer.Pending.Count, LargeGroupMaxCoalescedMessages);
+                batch = coalescer.Pending.GetRange(0, take);
+                coalescer.Pending.RemoveRange(0, take);
+            }
+
+            try
+            {
+                await LargeGroupWrites.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    var members = (await GetRawMembersAsync(sessionId)).ToList();
+                    if (members.Count > 0)
+                    {
+                        var items = batch.Select(x => (x.Message, x.ReminderIds, x.FollowerIds)).ToList();
+                        await IncrementCoalescedMembersAsync(items, members);
+                    }
+                }
+                finally
+                {
+                    LargeGroupWrites.Release();
+                }
+
+                foreach (var req in batch)
+                {
+                    req.Completion.TrySetResult();
+                }
+            }
+            catch (Exception ex)
+            {
+                foreach (var req in batch)
+                {
+                    req.Completion.TrySetException(ex);
+                }
+            }
+        }
+    }
+
+    private async Task IncrementCoalescedMembersAsync(
+        List<(MessageCacheItem Message, List<Guid> ReminderIds, List<Guid> FollowerIds)> items,
+        List<KeyValuePair<SessionUnitElement, MemberScore>> members)
+    {
+        if (items.Count == 0) return;
+
         var stopwatch = Stopwatch.StartNew();
-        var sessionId = message.SessionId;
-        var lastMessageId = message.Id;
-        var isPrivate = message.IsPrivate;
-        var isRemindAll = message.IsRemindAll;
+        var latestMessage = items
+            .Select(x => x.Message)
+            .OrderByDescending(m => m.Id)
+            .ThenByDescending(m => m.SessionSeq)
+            .First();
+        var sessionId = latestMessage.SessionId;
+        var lastMessageId = latestMessage.Id;
+
+        var totalPublic = 0;
+        var totalPrivate = 0;
+        var totalRemindAll = 0;
+        var senderPublicCounts = new Dictionary<Guid, int>();
+        var senderPrivateCounts = new Dictionary<Guid, int>();
+        var senderRemindAllCounts = new Dictionary<Guid, int>();
+        var latestSentByUnit = new Dictionary<Guid, MessageCacheItem>();
+        var remindMeCounts = new Dictionary<Guid, int>();
+        var followerCounts = new Dictionary<Guid, int>();
+
+        foreach (var (msg, reminderIds, followerIds) in items)
+        {
+            if (msg.IsPrivate) totalPrivate++; else totalPublic++;
+            if (msg.IsRemindAll) totalRemindAll++;
+
+            var senderId = msg.SenderSessionUnitId;
+            if (senderId.HasValue)
+            {
+                var sid = senderId.Value;
+                if (msg.IsPrivate)
+                    senderPrivateCounts[sid] = senderPrivateCounts.GetValueOrDefault(sid) + 1;
+                else
+                    senderPublicCounts[sid] = senderPublicCounts.GetValueOrDefault(sid) + 1;
+
+                if (msg.IsRemindAll)
+                    senderRemindAllCounts[sid] = senderRemindAllCounts.GetValueOrDefault(sid) + 1;
+
+                if (!latestSentByUnit.TryGetValue(sid, out var prev) || msg.Id > prev.Id)
+                    latestSentByUnit[sid] = msg;
+            }
+
+            if (reminderIds != null)
+            {
+                foreach (var uid in reminderIds.Distinct())
+                {
+                    if (!senderId.HasValue || uid != senderId.Value)
+                        remindMeCounts[uid] = remindMeCounts.GetValueOrDefault(uid) + 1;
+                }
+            }
+
+            if (followerIds != null)
+            {
+                foreach (var uid in followerIds.Distinct())
+                {
+                    if (!senderId.HasValue || uid != senderId.Value)
+                        followerCounts[uid] = followerCounts.GetValueOrDefault(uid) + 1;
+                }
+            }
+        }
 
         var memberMaps = await BatchGetMembersMapAsync(sessionId, MemberLoad.Immersed | MemberLoad.Creator | MemberLoad.Pinned | MemberLoad.Box);
         var immersedMap = memberMaps.Immersed;
@@ -1462,10 +1604,11 @@ return 1";
         var boxMap = memberMaps.Box;
 
         Logger.LogInformation(
-            "[{method}], sessionId:{sessionId}, lastMessageId:{lastMessageId}, count:{count},Elapsed:{ms}ms",
+            "[{method}], sessionId:{sessionId}, lastMessageId:{lastMessageId}, coalesced:{coalesced}, count:{count},Elapsed:{ms}ms",
             nameof(GetMembersAsync),
             sessionId,
             lastMessageId,
+            items.Count,
             members.Count,
             stopwatch.ElapsedMilliseconds);
 
@@ -1473,6 +1616,7 @@ return 1";
 
         var batch = Database.CreateBatch();
         var queued = 0;
+        var ticks = new DateTimeOffset(latestMessage.CreationTime).ToUnixTimeMilliseconds();
         foreach (var item in members)
         {
             if (queued == IncrementBatchSize)
@@ -1488,11 +1632,9 @@ return 1";
             var unitKey = UnitHashKey(unitId);
 
             var ownerStatisticSetKey = OwnerStatisticHashKey(ownerId);
-            var isSender = unitId == message.SenderSessionUnitId;
             var isImmersed = immersedMap.TryGetValue(element, out bool immersed) && immersed;
             var isCreator = creatorMap.TryGetValue(element, out bool creator) && creator;
             var sorting = pinnedMap.TryGetValue(element, out var _sorting) ? _sorting : 0;
-            var ticks = new DateTimeOffset(message.CreationTime).ToUnixTimeMilliseconds();
 
             var hasBox = boxMap.TryGetValue(element, out var boxId);
             RedisKey? ownerBoxFriendsSetKey = hasBox
@@ -1507,7 +1649,7 @@ return 1";
                 ownerBoxFriendsSetKey,
                 element,
                 lastMessageId,
-                message.SessionSeq,
+                latestMessage.SessionSeq,
                 ticks,
                 sorting);
 
@@ -1517,11 +1659,17 @@ return 1";
                 Expire(batch, ownerBoxFriendsSetKey.Value, CacheExpire);
             }
 
-            // Sender
-            if (isSender)
+            if (latestSentByUnit.TryGetValue(unitId, out var lastSent))
             {
                 _ = batch.ScriptEvaluateAsync(SetLastSendScript, [unitKey],
-                    [message.SessionSeq, F_LastSendMessageId, lastMessageId, F_LastSendTime, message.CreationTime.ToRedisValue()]);
+                    [lastSent.SessionSeq, F_LastSendMessageId, lastSent.Id, F_LastSendTime, lastSent.CreationTime.ToRedisValue()]);
+            }
+
+            var publicDelta = totalPublic - senderPublicCounts.GetValueOrDefault(unitId);
+            var privateDelta = totalPrivate - senderPrivateCounts.GetValueOrDefault(unitId);
+            var totalDelta = publicDelta + privateDelta;
+            if (totalDelta <= 0)
+            {
                 continue;
             }
 
@@ -1529,7 +1677,7 @@ return 1";
             // 仅对非免打扰会话累加盒子角标，保证未读数与已读扣减时的逻辑对称，避免免打扰消息污染盒子红点总数
             if (hasBox && !isImmersed)
             {
-                ZsetIncrementIfGuardKeyExist(batch, ownerStatisticSetKey, OwnerBoxBadgeZsetKey(ownerId), boxId.ToString(), 1);
+                ZsetIncrementIfGuardKeyExist(batch, ownerStatisticSetKey, OwnerBoxBadgeZsetKey(ownerId), boxId.ToString(), totalDelta);
             }
 
             // 分类角标 (StatisticMap: 单聊/群聊/服务号/机器人等 Tab 对应的未读数) 累加用途：
@@ -1537,58 +1685,65 @@ return 1";
             // 2. Field 统一使用 element.DestinationObjectType 与已读扣减严格对齐，避免因枚举映射差异导致增减错位。
             if (!isImmersed && element.DestinationObjectType.HasValue)
             {
-                HashIncrementIfExist(batch, StatisticMapHashKey(ownerId), element.DestinationObjectType.Value.ToString(), 1);
+                HashIncrementIfExist(batch, StatisticMapHashKey(ownerId), element.DestinationObjectType.Value.ToString(), totalDelta);
             }
 
             // badge
-            _ = batch.HashIncrementAsync(unitKey, isPrivate ? F_PrivateBadge : F_PublicBadge, 1);
+            if (publicDelta > 0)
+                _ = batch.HashIncrementAsync(unitKey, F_PublicBadge, publicDelta);
+            if (privateDelta > 0)
+                _ = batch.HashIncrementAsync(unitKey, F_PrivateBadge, privateDelta);
 
             // setTopping/pinned
             if (sorting > 0)
             {
-                HashIncrementIfExist(batch, ownerStatisticSetKey, F_Total_Pinned, 1);
-                ZsetIncrementIfGuardKeyExist(batch, ownerStatisticSetKey, OwnerPinnedBadgeSetKey(ownerId), element, 1);
+                HashIncrementIfExist(batch, ownerStatisticSetKey, F_Total_Pinned, totalDelta);
+                ZsetIncrementIfGuardKeyExist(batch, ownerStatisticSetKey, OwnerPinnedBadgeSetKey(ownerId), element, totalDelta);
             }
 
             //创建人
             if (isCreator)
             {
-                ZsetIncrementIfGuardKeyExist(batch, ownerStatisticSetKey, OwnerCreatorSetKey(ownerId), element, 1);
+                ZsetIncrementIfGuardKeyExist(batch, ownerStatisticSetKey, OwnerCreatorSetKey(ownerId), element, totalDelta);
             }
 
             // 静默方式 IsImmersed
             if (isImmersed)
             {
-                HashIncrementIfExist(batch, ownerStatisticSetKey, F_Total_Immersed, 1);
-                ZsetIncrementIfGuardKeyExist(batch, ownerStatisticSetKey, OwnerImmersedSetKey(ownerId), element, 1);
+                HashIncrementIfExist(batch, ownerStatisticSetKey, F_Total_Immersed, totalDelta);
+                ZsetIncrementIfGuardKeyExist(batch, ownerStatisticSetKey, OwnerImmersedSetKey(ownerId), element, totalDelta);
             }
             else
             {
-                HashIncrementIfExist(batch, ownerStatisticSetKey, isPrivate ? F_Total_Private : F_Total_Public, 1);
+                if (publicDelta > 0)
+                    HashIncrementIfExist(batch, ownerStatisticSetKey, F_Total_Public, publicDelta);
+                if (privateDelta > 0)
+                    HashIncrementIfExist(batch, ownerStatisticSetKey, F_Total_Private, privateDelta);
                 //HasBadge
-                ZsetIncrementIfGuardKeyExist(batch, ownerStatisticSetKey, OwnerHasBadgeSetKey(ownerId), element, 1);
+                ZsetIncrementIfGuardKeyExist(batch, ownerStatisticSetKey, OwnerHasBadgeSetKey(ownerId), element, totalDelta);
             }
 
             //remindAllCount
-            if (isRemindAll)
+            var remindAllDelta = totalRemindAll - senderRemindAllCounts.GetValueOrDefault(unitId);
+            if (remindAllDelta > 0)
             {
-                _ = batch.HashIncrementAsync(unitKey, F_RemindAllCount, 1);
-                HashIncrementIfExist(batch, ownerStatisticSetKey, F_Total_RemindAll, 1);
-                ZsetIncrementIfGuardKeyExist(batch, ownerStatisticSetKey, OwnerRemindAllSetKey(ownerId), element, 1);
+                _ = batch.HashIncrementAsync(unitKey, F_RemindAllCount, remindAllDelta);
+                HashIncrementIfExist(batch, ownerStatisticSetKey, F_Total_RemindAll, remindAllDelta);
+                ZsetIncrementIfGuardKeyExist(batch, ownerStatisticSetKey, OwnerRemindAllSetKey(ownerId), element, remindAllDelta);
             }
             //remindMeCount
-            if (reminderIds.Contains(unitId))
+            if (remindMeCounts.TryGetValue(unitId, out var remindMeDelta) && remindMeDelta > 0)
             {
-                _ = batch.HashIncrementAsync(unitKey, F_RemindMeCount, 1);
-                HashIncrementIfExist(batch, ownerStatisticSetKey, F_Total_RemindMe, 1);
-                ZsetIncrementIfGuardKeyExist(batch, ownerStatisticSetKey, OwnerRemindMeSetKey(ownerId), element, 1);
+                _ = batch.HashIncrementAsync(unitKey, F_RemindMeCount, remindMeDelta);
+                HashIncrementIfExist(batch, ownerStatisticSetKey, F_Total_RemindMe, remindMeDelta);
+                ZsetIncrementIfGuardKeyExist(batch, ownerStatisticSetKey, OwnerRemindMeSetKey(ownerId), element, remindMeDelta);
             }
             // followingCount
-            if (followerIds.Contains(unitId))
+            if (followerCounts.TryGetValue(unitId, out var followerDelta) && followerDelta > 0)
             {
-                _ = batch.HashIncrementAsync(unitKey, F_FollowingCount, 1);
-                HashIncrementIfExist(batch, ownerStatisticSetKey, F_Total_Following, 1);
-                ZsetIncrementIfGuardKeyExist(batch, ownerStatisticSetKey, OwnerFollowingSetKey(ownerId), element, 1);
+                _ = batch.HashIncrementAsync(unitKey, F_FollowingCount, followerDelta);
+                HashIncrementIfExist(batch, ownerStatisticSetKey, F_Total_Following, followerDelta);
+                ZsetIncrementIfGuardKeyExist(batch, ownerStatisticSetKey, OwnerFollowingSetKey(ownerId), element, followerDelta);
             }
 
 
@@ -1606,9 +1761,10 @@ return 1";
             await tail;
         }
 
-        Logger.LogInformation("[{method}] executed, lastMessageId:{lastMessageId}, Elapsed:{Elapsed}ms",
+        Logger.LogInformation("[{method}] executed, lastMessageId:{lastMessageId}, coalesced:{coalesced}, Elapsed:{Elapsed}ms",
             nameof(BatchIncrementAsync),
             lastMessageId,
+            items.Count,
             stopwatch.ElapsedMilliseconds);
     }
 
