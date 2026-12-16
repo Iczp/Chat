@@ -114,7 +114,20 @@ public class MessageSentDistributedEventHandler(
 
             Logger.LogWarning("MessageRepository.GetAsync: MessageId={Id}", message.Id);
 
-            var messageCacheItem = await MessageManager.GetCacheAsync(eventData.Id);
+            var messageCacheItem = await MessageManager.GetCacheAsync(eventData.Id)
+                ?? (await MessageManager.GetOrAddManyCacheAsync([eventData.Id])).FirstOrDefault().Value;
+            if (messageCacheItem == null)
+            {
+                Logger.LogError("MessageCacheItem is Null after GetOrAddManyCacheAsync: MessageId={Id}", eventData.Id);
+                return;
+            }
+
+            // 优先推送消息到客户端分布式事件，避免被后续数百人角标/统计计算阻塞实时到达延时
+            if (!eventData.RealtimeDispatched)
+            {
+                await MeasureAsync($"{nameof(PublishSendToClientDistributedAsync)}", () =>
+                    PublishSendToClientDistributedAsync(messageCacheItem, eventData.ReminderIdList, eventData.FollowerIdList));
+            }
 
             //统计消息
             if (!eventData.ReportDispatched)
@@ -141,13 +154,6 @@ public class MessageSentDistributedEventHandler(
             if (!eventData.AiDispatched)
             {
                 await MeasureAsync($"{nameof(EnqueueAiJobAsync)}", () => EnqueueAiJobAsync(messageCacheItem));
-            }
-
-            // 推送消息到客户端分布式事件
-            if (!eventData.RealtimeDispatched)
-            {
-                await MeasureAsync($"{nameof(PublishSendToClientDistributedAsync)}", () =>
-                    PublishSendToClientDistributedAsync(messageCacheItem, eventData.ReminderIdList, eventData.FollowerIdList));
             }
 
             var totalExecutedMilliseconds = ExecutedMilliseconds.Sum(x => x.Value);

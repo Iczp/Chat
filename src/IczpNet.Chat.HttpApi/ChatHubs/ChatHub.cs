@@ -154,7 +154,14 @@ public class ChatHub(
             }
 
             // 发布事件
-            await LocalEventBus.PublishAsync(connectedEto, onUnitOfWorkComplete: false);
+            try
+            {
+                await LocalEventBus.PublishAsync(connectedEto, onUnitOfWorkComplete: false);
+            }
+            catch (Volo.Abp.Data.AbpDbConcurrencyException ex)
+            {
+                Logger.LogWarning(ex, "[OnConnectedAsync] LocalEventBus concurrency conflict ignored for ConnectionId={ConnectionId}", Context.ConnectionId);
+            }
             await DistributedEventBus.PublishAsync(connectedEto, onUnitOfWorkComplete: false);
         }
         catch (TaskCanceledException ex)

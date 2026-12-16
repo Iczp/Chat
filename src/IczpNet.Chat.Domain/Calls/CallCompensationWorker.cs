@@ -49,7 +49,14 @@ public class CallCompensationWorker : AsyncPeriodicBackgroundWorkerBase
             }
             catch (Exception ex)
             {
-                Logger.LogWarning(ex, "CallCompensationWorker DeleteRoom retry failed for {RoomName}", lc.RoomName);
+                Logger.LogWarning("CallCompensationWorker DeleteRoom retry failed for {RoomName}: {Message}", lc.RoomName, ex.Message);
+                using var uow = uowManager.Begin(requiresNew: true, isTransactional: true);
+                var target = await lifecycleRepo.FindAsync(lc.Id);
+                if (target != null && target.ActionState == 3)
+                {
+                    target.NextRetryAt = DateTime.UtcNow.AddMinutes(1);
+                }
+                await uow.CompleteAsync();
             }
         }
 

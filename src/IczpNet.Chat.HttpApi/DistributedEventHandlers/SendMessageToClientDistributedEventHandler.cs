@@ -30,15 +30,48 @@ public class SendMessageToClientDistributedEventHandler(
     private static readonly Histogram<int> ConnectionsPerEvent = Meter.CreateHistogram<int>(
         "chat.realtime.target_connections", "{connection}");
 
+    private static readonly System.Threading.SemaphoreSlim ResolveGate = new(8, 8);
+
     [UnitOfWork(isTransactional: false)]
     public override async Task HandleEventAsync(SendMessageToClientDistributedEto eventData)
     {
         using var activity = ActivitySource.StartActivity("chat.realtime.deliver");
         var started = Stopwatch.GetTimestamp();
-        var recipients = await recipientResolver.ResolveOnlineAsync(eventData, cancellationTokenProvider.Token);
+        Logger.LogDebug("Entered realtime handler {Command} messageId={MessageId} seq={Seq}",
+            eventData.Command, eventData.MessageId, eventData.Message?.SessionSeq);
+        var waitStarted = Stopwatch.GetTimestamp();
+        Dictionary<string, List<CommandPayload.ScopeUnit>> recipients;
+        await ResolveGate.WaitAsync(cancellationTokenProvider.Token);
+        var gateWaitMs = Stopwatch.GetElapsedTime(waitStarted).TotalMilliseconds;
+        var resolveStarted = Stopwatch.GetTimestamp();
+        try
+        {
+            recipients = await recipientResolver.ResolveOnlineAsync(eventData, cancellationTokenProvider.Token);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "ResolveOnlineAsync failed for {Command} messageId={MessageId} seq={Seq}",
+                eventData.Command, eventData.MessageId, eventData.Message?.SessionSeq);
+            throw;
+        }
+        finally
+        {
+            ResolveGate.Release();
+        }
+        var resolveMs = Stopwatch.GetElapsedTime(resolveStarted).TotalMilliseconds;
         ResolutionDuration.Record(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
         ConnectionsPerEvent.Record(recipients.Count);
-        if (recipients.Count == 0) return;
+        Logger.LogDebug("Realtime event {Command} messageId={MessageId} seq={Seq} resolvedRecipients={Count} gateWaitMs={GateWaitMs:F0} resolveMs={ResolveMs:F0}",
+            eventData.Command, eventData.MessageId, eventData.Message?.SessionSeq, recipients.Count, gateWaitMs, resolveMs);
+        if (recipients.Count == 0)
+        {
+            if (eventData.Message is { SessionSeq: > 0 } skipped &&
+                (eventData.Command == CommandConsts.MessageCreated || eventData.Command == CommandConsts.MessageForwarded))
+            {
+                MarkSkippedSeq((CurrentTenant.Id, skipped.SessionId), skipped.SessionSeq);
+            }
+            return;
+        }
         if (eventData.Message is { SessionSeq: > 0 } message &&
             (eventData.Command == CommandConsts.MessageCreated || eventData.Command == CommandConsts.MessageForwarded))
         {
@@ -51,24 +84,28 @@ public class SendMessageToClientDistributedEventHandler(
 
         async Task DeliverAsync()
         {
-            await Task.WhenAll(recipients.Select(async recipient =>
-            {
-                var (connectionId, scopes) = recipient;
-                try
+            // Bound concurrent SignalR Redis Backplane PUBLISH calls to prevent outbound buffer spikes (e.g. >20MB).
+            await Parallel.ForEachAsync(
+                recipients,
+                new ParallelOptions { MaxDegreeOfParallelism = 4 },
+                async (recipient, _) =>
                 {
-                    await HubContext.Clients.Client(connectionId).ReceivedMessage(new CommandPayload
+                    var (connectionId, scopes) = recipient;
+                    try
                     {
-                        Command = eventData.Command,
-                        Payload = eventData,
-                        Scopes = scopes
-                    });
-                }
-                catch (Exception ex)
-                {
-                    Logger.LogWarning(ex, "Deliver {Command} for message {MessageId} to connection {ConnectionId} failed",
-                        eventData.Command, eventData.MessageId, connectionId);
-                }
-            }));
+                        await HubContext.Clients.Client(connectionId).ReceivedMessage(new CommandPayload
+                        {
+                            Command = eventData.Command,
+                            Payload = eventData,
+                            Scopes = scopes
+                        });
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.LogWarning(ex, "Deliver {Command} for message {MessageId} to connection {ConnectionId} failed",
+                            eventData.Command, eventData.MessageId, connectionId);
+                    }
+                });
         }
 
         Logger.LogDebug("Delivered {Command} for message {MessageId} to {Count} connections",
@@ -146,9 +183,22 @@ public class SendMessageToClientDistributedEventHandler(
         }
     }
 
-    private const int InitialGapWaitMs = 300;
-    private const int GapQuietWaitMs = 1000;
-    private const int MaxGapBudgetMs = 3000;
+    private const int InitialGapWaitMs = 50;
+    private const int GapQuietWaitMs = 50;
+    private const int MaxGapBudgetMs = 150;
+
+    internal static void MarkSkippedSeq((Guid?, Guid) key, long seq)
+    {
+        lock (Streams)
+        {
+            if (Streams.TryGetValue(key, out var stream) && seq == stream.Last + 1)
+            {
+                stream.Last = seq;
+                stream.IdleSince = Environment.TickCount64;
+                ReleaseNext(stream);
+            }
+        }
+    }
 
     private static void ReleaseNext(Stream stream, bool allowGap = false)
     {

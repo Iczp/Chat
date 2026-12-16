@@ -3,10 +3,12 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Diagnostics;
 using IczpNet.Chat.CommandPayloads;
 using IczpNet.Chat.Commands;
 using IczpNet.Chat.ConnectionPools;
 using IczpNet.Chat.SessionUnits;
+using Microsoft.Extensions.Logging;
 using Volo.Abp.DependencyInjection;
 
 namespace IczpNet.Chat.MessageSections.Messages;
@@ -14,7 +16,8 @@ namespace IczpNet.Chat.MessageSections.Messages;
 public class MessageRecipientResolver(
     ISessionUnitCacheManager sessionUnits,
     IOnlineManager online,
-    IMessageChangeRepository messages) : IMessageRecipientResolver, ITransientDependency
+    IMessageChangeRepository messages,
+    ILogger<MessageRecipientResolver> logger = null) : IMessageRecipientResolver, ITransientDependency
 {
     public async Task<Dictionary<string, List<CommandPayload.ScopeUnit>>> ResolveOnlineAsync(
         SendMessageToClientDistributedEto notification, CancellationToken cancellationToken = default)
@@ -36,6 +39,7 @@ public class MessageRecipientResolver(
         if (messageScoped && notification.MessageId <= 0)
             return [];
 
+        var t0 = Stopwatch.GetTimestamp();
         IEnumerable<(Guid UnitId, long OwnerId)> candidates;
         if (memberOnly || message?.IsPrivate == true)
         {
@@ -57,21 +61,62 @@ public class MessageRecipientResolver(
         }
 
         var candidateList = candidates.ToList();
+        var membersMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
         if (candidateList.Count == 0)
             return [];
 
+        var t1 = Stopwatch.GetTimestamp();
         var devices = await online.GetDevicesAsync(candidateList.Select(unit => unit.OwnerId).Distinct().ToList(), cancellationToken);
+        var devicesMs = Stopwatch.GetElapsedTime(t1).TotalMilliseconds;
         var onlineUnits = candidateList.Where(unit => devices.ContainsKey(unit.OwnerId)).ToList();
         if (onlineUnits.Count == 0)
+        {
+            if (membersMs > 200 || devicesMs > 200)
+                logger.LogInformation("ResolveOnlineAsync empty onlineUnits: messageId={MessageId} candidates={Candidates} membersMs={MembersMs:F0} devicesMs={DevicesMs:F0}",
+                    notification.MessageId, candidateList.Count, membersMs, devicesMs);
             return [];
+        }
 
+        var t2 = Stopwatch.GetTimestamp();
         var unitIds = onlineUnits.Select(unit => unit.UnitId).ToList();
-        var recipients = messageScoped
-            ? command == CommandConsts.MessageRollbacked
-                ? await messages.GetRollbackRecipientsAsync(sessionId.Value, notification.MessageId, unitIds, cancellationToken)
-                : await messages.GetVisibleRecipientsAsync(sessionId.Value, notification.MessageId, unitIds, cancellationToken)
-            : await messages.GetActiveRecipientsAsync(sessionId.Value, unitIds, cancellationToken);
-        var allowed = recipients.ToHashSet();
+        HashSet<Guid> allowed;
+        var isLiveNewMessage = (command == CommandConsts.MessageCreated || command == CommandConsts.MessageForwarded)
+            && message != null
+            && message.CreationTime != default
+            && (Math.Abs((DateTime.Now - message.CreationTime).TotalSeconds) < 60
+                || Math.Abs((DateTime.UtcNow - message.CreationTime).TotalSeconds) < 60);
+        if (isLiveNewMessage)
+        {
+            if (message.IsRollbacked || message.RollbackTime.HasValue)
+            {
+                return [];
+            }
+
+            var cachedUnits = (await sessionUnits.GetManyAsync(unitIds, cancellationToken))
+                .GroupBy(x => x.Key)
+                .ToDictionary(g => g.Key, g => g.First().Value);
+            allowed = unitIds
+                .Where(id => !cachedUnits.TryGetValue(id, out var unit) || unit == null ||
+                    (unit.IsEnabled &&
+                     (!unit.StartMessageId.HasValue || message.Id > unit.StartMessageId.Value) &&
+                     (!unit.EndMessageId.HasValue || message.Id <= unit.EndMessageId.Value)))
+                .ToHashSet();
+        }
+        else
+        {
+            var recipients = messageScoped
+                ? command == CommandConsts.MessageRollbacked
+                    ? await messages.GetRollbackRecipientsAsync(sessionId.Value, notification.MessageId, unitIds, cancellationToken)
+                    : await messages.GetVisibleRecipientsAsync(sessionId.Value, notification.MessageId, unitIds, cancellationToken)
+                : await messages.GetActiveRecipientsAsync(sessionId.Value, unitIds, cancellationToken);
+            allowed = recipients.ToHashSet();
+        }
+        var dbMs = Stopwatch.GetElapsedTime(t2).TotalMilliseconds;
+        if (membersMs > 2000 || devicesMs > 2000 || dbMs > 2000)
+        {
+            logger?.LogWarning("ResolveOnlineAsync slow: messageId={MessageId} candidates={Candidates} online={Online} recipients={Recipients} membersMs={MembersMs:F0} devicesMs={DevicesMs:F0} dbMs={DbMs:F0}",
+                notification.MessageId, candidateList.Count, onlineUnits.Count, allowed.Count, membersMs, devicesMs, dbMs);
+        }
 
         return onlineUnits.Where(unit => allowed.Contains(unit.UnitId))
             .SelectMany(unit => devices[unit.OwnerId]

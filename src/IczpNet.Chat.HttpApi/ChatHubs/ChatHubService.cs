@@ -101,29 +101,35 @@ public abstract class ChatHubService : DomainService
 
         Logger.LogInformation($"SendToFriendsAsync [{nameof(IChatClient.ReceivedMessage)}] firendConnectionId Count:{firendConnectionIdList.Count},command={command}");
 
-        var num = 0;
-        foreach (var firendsConnection in firendConnectionList)
+        var friendPayload = new FriendStatus()
         {
-            var commandPayload = new CommandPayload
+            UserId = connectionPool.UserId,
+            ChatObjectIdList = connectionPool.ChatObjectIdList,
+            DeviceTypes = [connectionPool.DeviceType],
+            LastActiveTime = connectionPool.ActiveTime ?? connectionPool.CreationTime,
+        };
+
+        var userGroups = firendConnectionList
+            .Where(x => !string.IsNullOrEmpty(x.ConnectionId))
+            .GroupBy(x => x.UserId)
+            .ToList();
+
+        await Parallel.ForEachAsync(
+            userGroups,
+            new ParallelOptions { MaxDegreeOfParallelism = 4 },
+            async (group, _) =>
             {
-                AppUserId = firendsConnection.UserId,
-                Scopes = [],
-                Command = command,
-                Payload = new FriendStatus()
+                var connIds = group.Select(x => x.ConnectionId).Distinct().ToList();
+                if (connIds.Count == 0) return;
+                var commandPayload = new CommandPayload
                 {
-                    UserId = connectionPool.UserId,
-                    ChatObjectIdList = connectionPool.ChatObjectIdList,
-                    DeviceTypes = [connectionPool.DeviceType],
-                    LastActiveTime = connectionPool.ActiveTime ?? connectionPool.CreationTime,
-                },
-            };
-
-            await HubContext.Clients.Client(firendsConnection.ConnectionId).ReceivedMessage(commandPayload);
-
-            num++;
-            Logger.LogInformation($"SendToFriendsAsync [{num}/{firendConnectionIdList.Count}] firendConnectionId:{firendsConnection},command={command}");
-            //await HubContext.Clients.All.ReceivedMessage(commandPayload);
-        }
+                    AppUserId = group.Key,
+                    Scopes = [],
+                    Command = command,
+                    Payload = friendPayload,
+                };
+                await HubContext.Clients.Clients(connIds).ReceivedMessage(commandPayload);
+            });
     }
 
     /// <summary>

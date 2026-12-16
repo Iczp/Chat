@@ -1444,7 +1444,7 @@ return 1";
     }
 
     private const int IncrementBatchSize = 512;
-    private static readonly SemaphoreSlim LargeGroupWrites = new(2, 2);
+    private static readonly SemaphoreSlim LargeGroupWrites = new(1, 1);
 
     private async Task IncrementMembersAsync(MessageCacheItem message, List<Guid> reminderIds,
         List<Guid> followerIds, List<KeyValuePair<SessionUnitElement, MemberScore>> members)

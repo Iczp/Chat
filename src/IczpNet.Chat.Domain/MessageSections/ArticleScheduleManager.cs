@@ -113,7 +113,8 @@ public class ArticleScheduleManager(
 
     public async Task RecoverAsync()
     {
-        CheckEnabled();
+        if (distributedLock is NullAbpDistributedLock || !configuration.GetValue("Chat:ArticleSchedules:Enabled", false))
+            return;
         await using var handle = await distributedLock.TryAcquireAsync("Chat:ArticleSchedule:Dispatch", TimeSpan.Zero, cancellationTokenProvider.Token);
         if (handle == null) return;
         using var uow = unitOfWorkManager.Begin(requiresNew: true, isTransactional: true);
