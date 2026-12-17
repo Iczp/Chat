@@ -170,6 +170,18 @@ public class ChatHttpApiHostModule : AbpModule
                             });
                     }
 
+                    if (path.StartsWith("/api/chat/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return RateLimitPartition.GetConcurrencyLimiter(
+                            "chat-default",
+                            _ => new ConcurrencyLimiterOptions
+                            {
+                                PermitLimit = Math.Max(64, overloadOptions.QueryConcurrencyLimit * 2),
+                                QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                                QueueLimit = Math.Max(16, overloadOptions.QueryQueueLimit * 2)
+                            });
+                    }
+
                     return RateLimitPartition.GetNoLimiter("default");
                 });
             });
@@ -565,6 +577,33 @@ public class ChatHttpApiHostModule : AbpModule
         app.UseRouting();
         app.UseCors();
         var overloadConfig = context.GetConfiguration().GetSection(ChatOverloadOptions.SectionName).Get<ChatOverloadOptions>() ?? new ChatOverloadOptions();
+        if (overloadConfig.EnableLoadShedding)
+        {
+            app.Use(async (httpContext, next) =>
+            {
+                var path = httpContext.Request.Path.Value ?? string.Empty;
+                if (path.StartsWith("/api/chat/", StringComparison.OrdinalIgnoreCase))
+                {
+                    var redisGuard = httpContext.RequestServices.GetService<IczpNet.Chat.ConnectionPools.IRedisOverloadGuard>();
+                    if (redisGuard != null && redisGuard.IsSheddingActive)
+                    {
+                        httpContext.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                        httpContext.Response.Headers.RetryAfter = "2";
+                        httpContext.Response.ContentType = "application/json; charset=utf-8";
+                        await httpContext.Response.WriteAsJsonAsync(new
+                        {
+                            error = new
+                            {
+                                code = "OverloadProtection:RedisCircuitOpen",
+                                message = "服务繁忙，请稍后重试"
+                            }
+                        }, httpContext.RequestAborted);
+                        return;
+                    }
+                }
+                await next();
+            });
+        }
         if (overloadConfig.EnableRateLimiting)
         {
             app.UseRateLimiter();
