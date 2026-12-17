@@ -16,6 +16,7 @@ public sealed class NodeDirectDeliverEnvelope
 {
     public string Command { get; set; }
     public SendMessageToClientDistributedEto Payload { get; set; }
+    public bool IsLargeGroupBatch { get; set; }
     public List<NodeDirectDeliverTarget> Targets { get; set; } = [];
 }
 

@@ -3,6 +3,8 @@ using IczpNet.Chat.CommandPayloads;
 using IczpNet.Chat.Commands;
 using IczpNet.Chat.ConnectionPools;
 using IczpNet.Chat.Hosting;
+using IczpNet.Chat.Options;
+using Microsoft.Extensions.Options;
 using Volo.Abp.Domain.Entities.Events;
 using Volo.Abp.EventBus;
 using System;
@@ -25,6 +27,8 @@ public class SendMessageToClientDistributedEventHandler(
     ICallerContextManager callerContextManager,
     ICurrentHosted currentHosted,
     IRedisOverloadGuard redisOverloadGuard,
+    ILocalSignalRBatchDeliverer localDeliverer,
+    IOptions<ChatOverloadOptions> overloadOptions,
     INodeDirectDeliverBus nodeDirectDeliverBus = null)
     : SendToClientDistributedEventHandler<SendMessageToClientDistributedEto>,
       ILocalEventHandler<EntityCreatedEventData<Message>>, ITransientDependency
@@ -93,31 +97,19 @@ public class SendMessageToClientDistributedEventHandler(
 
         async Task DeliverAsync()
         {
-            var localDeliveries = new List<(string ConnectionId, CommandPayload Payload)>();
-            var remoteRecipients = new List<(string ConnectionId, string Host, List<CommandPayload.ScopeUnit> Scopes)>();
-            var payloadCache = new Dictionary<string, CommandPayload>();
+            var opts = overloadOptions.Value;
+            var allowBatch = opts.LargeGroupFrameBatchEnabled
+                && eventData.Command == CommandConsts.MessageCreated
+                && recipients.Count >= opts.LargeGroupFrameBatchMinRecipients;
 
-            CommandPayload GetOrCreatePayload(List<CommandPayload.ScopeUnit> scopes)
-            {
-                var key = BuildScopeKey(scopes);
-                if (!payloadCache.TryGetValue(key, out var payload))
-                {
-                    payload = new CommandPayload
-                    {
-                        Command = eventData.Command,
-                        Payload = eventData,
-                        Scopes = scopes
-                    };
-                    payloadCache[key] = payload;
-                }
-                return payload;
-            }
+            var localDeliveries = new List<(string ConnectionId, List<CommandPayload.ScopeUnit> Scopes)>();
+            var remoteRecipients = new List<(string ConnectionId, string Host, List<CommandPayload.ScopeUnit> Scopes)>();
 
             foreach (var (connectionId, (host, scopes)) in recipients)
             {
                 if (callerContextManager.IsLocalConnection(connectionId))
                 {
-                    localDeliveries.Add((connectionId, GetOrCreatePayload(scopes)));
+                    localDeliveries.Add((connectionId, scopes));
                 }
                 else
                 {
@@ -125,7 +117,7 @@ public class SendMessageToClientDistributedEventHandler(
                 }
             }
 
-            // 1. 本节点连接直接写本地 WebSocket（Clients.Client 命中本地连接表，零 Redis Backplane Pub/Sub）
+            // 1. 本节点连接直接写本地 WebSocket（大群突发时经 50ms 窗口合批为 created@message.batch）
             if (localDeliveries.Count > 0)
             {
                 await Parallel.ForEachAsync(
@@ -133,15 +125,12 @@ public class SendMessageToClientDistributedEventHandler(
                     new ParallelOptions { MaxDegreeOfParallelism = 32 },
                     async (item, _) =>
                     {
-                        try
-                        {
-                            await HubContext.Clients.Client(item.ConnectionId).ReceivedMessage(item.Payload);
-                        }
-                        catch (Exception ex)
-                        {
-                            Logger.LogDebug(ex, "Local deliver {Command} for message {MessageId} to conn {ConnectionId} failed",
-                                eventData.Command, eventData.MessageId, item.ConnectionId);
-                        }
+                        await localDeliverer.DeliverAsync(
+                            item.ConnectionId,
+                            eventData.Command,
+                            eventData,
+                            item.Scopes,
+                            allowBatch);
                     });
             }
 
@@ -190,6 +179,7 @@ public class SendMessageToClientDistributedEventHandler(
                             {
                                 Command = eventData.Command,
                                 Payload = eventData,
+                                IsLargeGroupBatch = allowBatch,
                                 Targets = kv.Value.Values.ToList()
                             };
                             try

@@ -46,4 +46,24 @@ public class ChatOverloadOptions
     /// Redis 熔断降级持续时间（秒），期间自动跳过上下线广播等非核心负载。
     /// </summary>
     public int RedisCircuitBreakSeconds { get; set; } = 15;
+
+    /// <summary>
+    /// 是否启用大群 50ms 窗口消息帧合批推送（created@message.batch）。
+    /// </summary>
+    public bool LargeGroupFrameBatchEnabled { get; set; } = true;
+
+    /// <summary>
+    /// 触发消息帧合批的最小在线接收连接数阈值。
+    /// </summary>
+    public int LargeGroupFrameBatchMinRecipients { get; set; } = 50;
+
+    /// <summary>
+    /// 大群消息帧合批等待窗口（毫秒）。
+    /// </summary>
+    public int LargeGroupFrameBatchWindowMs { get; set; } = 50;
+
+    /// <summary>
+    /// 单帧最多合并的消息条数。
+    /// </summary>
+    public int LargeGroupFrameBatchMaxItems { get; set; } = 32;
 }

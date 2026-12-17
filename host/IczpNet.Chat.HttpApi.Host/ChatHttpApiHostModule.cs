@@ -116,6 +116,7 @@ public class ChatHttpApiHostModule : AbpModule
             throw new System.InvalidOperationException("Durable realtime dispatch requires the SignalR Redis backplane.");
         }
         context.Services.AddConfiguredSignalRRedisBackplane(configuration, "chat");
+        context.Services.AddSingleton<ILocalSignalRBatchDeliverer, LargeGroupFrameBatcher>();
         context.Services.AddSingleton<INodeDirectDeliverBus, RabbitMqNodeDirectDeliverBus>();
         context.Services.AddHostedService<NodeDirectDeliverWorker>();
         context.Services.AddHttpClient();

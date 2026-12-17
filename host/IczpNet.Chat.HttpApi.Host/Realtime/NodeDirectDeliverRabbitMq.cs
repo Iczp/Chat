@@ -184,7 +184,7 @@ public sealed class NodeDirectDeliverWorker(
     IConfiguration configuration,
     ICurrentHosted currentHosted,
     ICallerContextManager callerContextManager,
-    IHubContext<ChatHub, IChatClient> hubContext,
+    ILocalSignalRBatchDeliverer localDeliverer,
     ILogger<NodeDirectDeliverWorker> logger) : BackgroundService
 {
     private const ushort DispatchConcurrency = 16;
@@ -289,7 +289,7 @@ public sealed class NodeDirectDeliverWorker(
 
     private async Task DeliverLocalAsync(NodeDirectDeliverEnvelope envelope, CancellationToken cancellationToken)
     {
-        var items = new List<(string ConnectionId, CommandPayload Payload)>();
+        var items = new List<(string ConnectionId, List<CommandPayload.ScopeUnit> Scopes)>();
         foreach (var target in envelope.Targets)
         {
             if (target.ConnectionIds == null || target.ConnectionIds.Count == 0)
@@ -297,18 +297,12 @@ public sealed class NodeDirectDeliverWorker(
                 continue;
             }
 
-            var commandPayload = new CommandPayload
-            {
-                Command = envelope.Command,
-                Payload = envelope.Payload,
-                Scopes = target.Scopes ?? []
-            };
-
+            var scopes = target.Scopes ?? [];
             foreach (var connId in target.ConnectionIds)
             {
                 if (callerContextManager.IsLocalConnection(connId))
                 {
-                    items.Add((connId, commandPayload));
+                    items.Add((connId, scopes));
                 }
             }
         }
@@ -323,15 +317,12 @@ public sealed class NodeDirectDeliverWorker(
             new ParallelOptions { MaxDegreeOfParallelism = 32, CancellationToken = cancellationToken },
             async (item, _) =>
             {
-                try
-                {
-                    // Clients.Client(connId) hits local _connections in RedisHubLifetimeManager with zero Redis Pub/Sub.
-                    await hubContext.Clients.Client(item.ConnectionId).ReceivedMessage(item.Payload);
-                }
-                catch (Exception ex)
-                {
-                    logger.LogDebug(ex, "Local direct push failed for conn={ConnectionId}", item.ConnectionId);
-                }
+                await localDeliverer.DeliverAsync(
+                    item.ConnectionId,
+                    envelope.Command,
+                    envelope.Payload,
+                    item.Scopes,
+                    envelope.IsLargeGroupBatch);
             });
     }
 }

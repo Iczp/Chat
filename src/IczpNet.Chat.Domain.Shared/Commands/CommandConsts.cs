@@ -25,6 +25,11 @@ public class CommandConsts
     public static string MessageCreated { get; set; } = "created@message";
 
     /// <summary>
+    /// 大群突发消息合批帧 default: created@message.batch
+    /// </summary>
+    public const string MessageCreatedBatch = "created@message.batch";
+
+    /// <summary>
     /// 消息变更 default: updated@message
     /// </summary>
     public static string MessageUpdated { get; set; } = "updated@message";
