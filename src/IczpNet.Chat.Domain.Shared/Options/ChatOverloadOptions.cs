@@ -33,6 +33,16 @@ public class ChatOverloadOptions
     public int QueryQueueLimit { get; set; } = 32;
 
     /// <summary>
+    /// 单实例其余 /api/chat/* 接口默认最大并发许可数。
+    /// </summary>
+    public int DefaultChatConcurrencyLimit { get; set; } = 256;
+
+    /// <summary>
+    /// 单实例其余 /api/chat/* 接口默认排队上限。
+    /// </summary>
+    public int DefaultChatQueueLimit { get; set; } = 64;
+
+    /// <summary>
     /// 是否启用过载熔断降级（Redis 连续超时时自动丢弃非核心旁路）。
     /// </summary>
     public bool EnableLoadShedding { get; set; } = true;
