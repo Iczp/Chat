@@ -122,70 +122,126 @@ public class ChatHttpApiHostModule : AbpModule
         context.Services.AddHttpClient();
         Configure<ChatOverloadOptions>(configuration.GetSection(ChatOverloadOptions.SectionName));
         var overloadOptions = configuration.GetSection(ChatOverloadOptions.SectionName).Get<ChatOverloadOptions>() ?? new ChatOverloadOptions();
-        if (overloadOptions.EnableRateLimiting)
-        {
-            context.Services.AddRateLimiter(limiterOptions =>
-            {
-                limiterOptions.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
-                limiterOptions.OnRejected = async (rejectedContext, cancellationToken) =>
-                {
-                    rejectedContext.HttpContext.Response.Headers.RetryAfter = "2";
-                    rejectedContext.HttpContext.Response.ContentType = "application/json; charset=utf-8";
-                    await rejectedContext.HttpContext.Response.WriteAsJsonAsync(new
-                    {
-                        error = new
-                        {
-                            code = "OverloadProtection:RateLimitExceeded",
-                            message = "服务繁忙，请稍后重试"
-                        }
-                    }, cancellationToken);
-                };
+        var rateLimitingConfig = configuration.GetSection(IczpNet.Chat.HttpApi.Host.Options.RateLimitingConfig.SectionName).Get<IczpNet.Chat.HttpApi.Host.Options.RateLimitingConfig>()
+            ?? new IczpNet.Chat.HttpApi.Host.Options.RateLimitingConfig();
+        context.Services.Configure<IczpNet.Chat.HttpApi.Host.Options.RateLimitingConfig>(
+            configuration.GetSection(IczpNet.Chat.HttpApi.Host.Options.RateLimitingConfig.SectionName));
 
+        context.Services.Configure<ForwardedHeadersOptions>(options =>
+        {
+            options.ForwardedHeaders = Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedFor
+                | Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedProto;
+            options.KnownIPNetworks.Clear();
+            options.KnownProxies.Clear();
+        });
+
+        context.Services.AddRateLimiter(limiterOptions =>
+        {
+            limiterOptions.RejectionStatusCode = rateLimitingConfig.RejectionStatusCode;
+            limiterOptions.OnRejected = async (rejectedContext, cancellationToken) =>
+            {
+                rejectedContext.HttpContext.Response.Headers.RetryAfter = "2";
+                rejectedContext.HttpContext.Response.ContentType = "application/json; charset=utf-8";
+                await rejectedContext.HttpContext.Response.WriteAsJsonAsync(new
+                {
+                    code = 429,
+                    message = "请求过于频繁，请稍后再试"
+                }, cancellationToken);
+            };
+
+            static string ResolvePartitionKey(HttpContext httpContext)
+            {
+                return httpContext.User.Identity?.Name
+                    ?? httpContext.Connection.RemoteIpAddress?.ToString()
+                    ?? "unknown";
+            }
+
+            if (rateLimitingConfig.Global.Enabled)
+            {
                 limiterOptions.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
                 {
-                    var path = httpContext.Request.Path.Value ?? string.Empty;
-                    if (path.StartsWith("/api/chat/message-sender/", StringComparison.OrdinalIgnoreCase))
-                    {
-                        return RateLimitPartition.GetConcurrencyLimiter(
-                            "chat-send",
-                            _ => new ConcurrencyLimiterOptions
-                            {
-                                PermitLimit = Math.Max(1, overloadOptions.SendMessageConcurrencyLimit),
-                                QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
-                                QueueLimit = Math.Max(0, overloadOptions.SendMessageQueueLimit)
-                            });
-                    }
-
-                    if (path.StartsWith("/api/chat/message/history", StringComparison.OrdinalIgnoreCase)
-                        || path.StartsWith("/api/chat/session-unit-cache/", StringComparison.OrdinalIgnoreCase)
-                        || path.StartsWith("/api/chat/online/", StringComparison.OrdinalIgnoreCase))
-                    {
-                        return RateLimitPartition.GetConcurrencyLimiter(
-                            "chat-query",
-                            _ => new ConcurrencyLimiterOptions
-                            {
-                                PermitLimit = Math.Max(1, overloadOptions.QueryConcurrencyLimit),
-                                QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
-                                QueueLimit = Math.Max(0, overloadOptions.QueryQueueLimit)
-                            });
-                    }
-
-                    if (path.StartsWith("/api/chat/", StringComparison.OrdinalIgnoreCase))
-                    {
-                        return RateLimitPartition.GetConcurrencyLimiter(
-                            "chat-default",
-                            _ => new ConcurrencyLimiterOptions
-                            {
-                                PermitLimit = Math.Max(64, overloadOptions.QueryConcurrencyLimit * 2),
-                                QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
-                                QueueLimit = Math.Max(16, overloadOptions.QueryQueueLimit * 2)
-                            });
-                    }
-
-                    return RateLimitPartition.GetNoLimiter("default");
+                    var key = ResolvePartitionKey(httpContext);
+                    return RateLimitPartition.GetFixedWindowLimiter(
+                        key,
+                        _ => new FixedWindowRateLimiterOptions
+                        {
+                            PermitLimit = Math.Max(1, rateLimitingConfig.Global.PermitLimit),
+                            Window = TimeSpan.FromSeconds(Math.Max(1, rateLimitingConfig.Global.WindowSeconds)),
+                            QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                            QueueLimit = Math.Max(0, rateLimitingConfig.Global.QueueLimit),
+                            AutoReplenishment = true
+                        });
                 });
-            });
-        }
+            }
+
+            foreach (var (policyName, policy) in rateLimitingConfig.Policies)
+            {
+                if (string.IsNullOrWhiteSpace(policyName) || policy == null)
+                {
+                    continue;
+                }
+
+                switch (policy.Type?.Trim().ToLowerInvariant())
+                {
+                    case "slidingwindow":
+                        limiterOptions.AddPolicy(policyName, httpContext =>
+                            RateLimitPartition.GetSlidingWindowLimiter(
+                                ResolvePartitionKey(httpContext),
+                                _ => new SlidingWindowRateLimiterOptions
+                                {
+                                    PermitLimit = Math.Max(1, policy.PermitLimit),
+                                    Window = TimeSpan.FromSeconds(Math.Max(1, policy.WindowSeconds)),
+                                    SegmentsPerWindow = Math.Max(1, policy.SegmentsPerWindow),
+                                    QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                                    QueueLimit = Math.Max(0, policy.QueueLimit),
+                                    AutoReplenishment = policy.AutoReplenishment
+                                }));
+                        break;
+
+                    case "tokenbucket":
+                        limiterOptions.AddPolicy(policyName, httpContext =>
+                            RateLimitPartition.GetTokenBucketLimiter(
+                                ResolvePartitionKey(httpContext),
+                                _ => new TokenBucketRateLimiterOptions
+                                {
+                                    TokenLimit = Math.Max(1, policy.TokenLimit),
+                                    TokensPerPeriod = Math.Max(1, policy.TokensPerPeriod),
+                                    ReplenishmentPeriod = TimeSpan.FromSeconds(Math.Max(1, policy.ReplenishmentPeriodSeconds)),
+                                    QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                                    QueueLimit = Math.Max(0, policy.QueueLimit),
+                                    AutoReplenishment = policy.AutoReplenishment
+                                }));
+                        break;
+
+                    case "concurrency":
+                        limiterOptions.AddPolicy(policyName, httpContext =>
+                            RateLimitPartition.GetConcurrencyLimiter(
+                                ResolvePartitionKey(httpContext),
+                                _ => new ConcurrencyLimiterOptions
+                                {
+                                    PermitLimit = Math.Max(1, policy.PermitLimit),
+                                    QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                                    QueueLimit = Math.Max(0, policy.QueueLimit)
+                                }));
+                        break;
+
+                    case "fixedwindow":
+                    default:
+                        limiterOptions.AddPolicy(policyName, httpContext =>
+                            RateLimitPartition.GetFixedWindowLimiter(
+                                ResolvePartitionKey(httpContext),
+                                _ => new FixedWindowRateLimiterOptions
+                                {
+                                    PermitLimit = Math.Max(1, policy.PermitLimit),
+                                    Window = TimeSpan.FromSeconds(Math.Max(1, policy.WindowSeconds)),
+                                    QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                                    QueueLimit = Math.Max(0, policy.QueueLimit),
+                                    AutoReplenishment = policy.AutoReplenishment
+                                }));
+                        break;
+                }
+            }
+        });
         Configure<IczpNet.Chat.Calls.LiveKitOptions>(configuration.GetSection(IczpNet.Chat.Calls.LiveKitOptions.SectionName));
         Configure<MessageOptions>(options =>
         {
@@ -575,6 +631,7 @@ public class ChatHttpApiHostModule : AbpModule
         app.UseCorrelationId();
         app.UseStaticFiles();
         app.UseRouting();
+        app.UseForwardedHeaders();
         app.UseCors();
         var overloadConfig = context.GetConfiguration().GetSection(ChatOverloadOptions.SectionName).Get<ChatOverloadOptions>() ?? new ChatOverloadOptions();
         if (overloadConfig.EnableLoadShedding)
@@ -592,11 +649,8 @@ public class ChatHttpApiHostModule : AbpModule
                         httpContext.Response.ContentType = "application/json; charset=utf-8";
                         await httpContext.Response.WriteAsJsonAsync(new
                         {
-                            error = new
-                            {
-                                code = "OverloadProtection:RedisCircuitOpen",
-                                message = "服务繁忙，请稍后重试"
-                            }
+                            code = 429,
+                            message = "请求过于频繁，请稍后再试"
                         }, httpContext.RequestAborted);
                         return;
                     }
@@ -604,10 +658,7 @@ public class ChatHttpApiHostModule : AbpModule
                 await next();
             });
         }
-        if (overloadConfig.EnableRateLimiting)
-        {
-            app.UseRateLimiter();
-        }
+        app.UseRateLimiter();
         app.UseCookiePolicy();
         app.UseAuthentication();
         if (MultiTenancyConsts.IsEnabled)
