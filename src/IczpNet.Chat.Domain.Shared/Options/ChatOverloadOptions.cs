@@ -43,6 +43,32 @@ public class ChatOverloadOptions
     public int DefaultChatQueueLimit { get; set; } = 64;
 
     /// <summary>
+    /// 发送类限流分区匹配的路径前缀列表。
+    /// </summary>
+    public string[] SendMessagePathPrefixes { get; set; } =
+    [
+        "/api/chat/message-sender/"
+    ];
+
+    /// <summary>
+    /// 高频查询类限流分区匹配的路径前缀列表。
+    /// </summary>
+    public string[] QueryPathPrefixes { get; set; } =
+    [
+        "/api/chat/message/history",
+        "/api/chat/session-unit-cache/",
+        "/api/chat/online/"
+    ];
+
+    /// <summary>
+    /// 兜底限流与熔断快速拒绝匹配的路径前缀列表。
+    /// </summary>
+    public string[] DefaultChatPathPrefixes { get; set; } =
+    [
+        "/api/chat/"
+    ];
+
+    /// <summary>
     /// 是否启用过载熔断降级（Redis 连续超时时自动丢弃非核心旁路）。
     /// </summary>
     public bool EnableLoadShedding { get; set; } = true;

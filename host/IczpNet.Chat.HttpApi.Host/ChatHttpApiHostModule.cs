@@ -150,7 +150,7 @@ public class ChatHttpApiHostModule : AbpModule
                 limiterOptions.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
                 {
                     var path = httpContext.Request.Path.Value ?? string.Empty;
-                    if (path.StartsWith("/api/chat/message-sender/", StringComparison.OrdinalIgnoreCase))
+                    if (MatchesAnyPrefix(path, overloadOptions.SendMessagePathPrefixes))
                     {
                         return RateLimitPartition.GetConcurrencyLimiter(
                             "chat-send",
@@ -162,9 +162,7 @@ public class ChatHttpApiHostModule : AbpModule
                             });
                     }
 
-                    if (path.StartsWith("/api/chat/message/history", StringComparison.OrdinalIgnoreCase)
-                        || path.StartsWith("/api/chat/session-unit-cache/", StringComparison.OrdinalIgnoreCase)
-                        || path.StartsWith("/api/chat/online/", StringComparison.OrdinalIgnoreCase))
+                    if (MatchesAnyPrefix(path, overloadOptions.QueryPathPrefixes))
                     {
                         return RateLimitPartition.GetConcurrencyLimiter(
                             "chat-query",
@@ -176,7 +174,7 @@ public class ChatHttpApiHostModule : AbpModule
                             });
                     }
 
-                    if (path.StartsWith("/api/chat/", StringComparison.OrdinalIgnoreCase))
+                    if (MatchesAnyPrefix(path, overloadOptions.DefaultChatPathPrefixes))
                     {
                         return RateLimitPartition.GetConcurrencyLimiter(
                             "chat-default",
@@ -549,6 +547,22 @@ public class ChatHttpApiHostModule : AbpModule
 
     }
 
+    private static bool MatchesAnyPrefix(string path, string[] prefixes)
+    {
+        if (string.IsNullOrEmpty(path) || prefixes == null || prefixes.Length == 0)
+        {
+            return false;
+        }
+        foreach (var prefix in prefixes)
+        {
+            if (!string.IsNullOrWhiteSpace(prefix) && path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static (int Width, int Height) ParseSize(string value, (int Width, int Height) fallback)
     {
         if (string.IsNullOrWhiteSpace(value)) return fallback;
@@ -589,7 +603,7 @@ public class ChatHttpApiHostModule : AbpModule
             app.Use(async (httpContext, next) =>
             {
                 var path = httpContext.Request.Path.Value ?? string.Empty;
-                if (path.StartsWith("/api/chat/", StringComparison.OrdinalIgnoreCase))
+                if (MatchesAnyPrefix(path, overloadConfig.DefaultChatPathPrefixes))
                 {
                     var redisGuard = httpContext.RequestServices.GetService<IczpNet.Chat.ConnectionPools.IRedisOverloadGuard>();
                     if (redisGuard != null && redisGuard.IsSheddingActive)
