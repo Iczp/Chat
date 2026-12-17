@@ -264,8 +264,8 @@ public class ChatHub(
 
         await ConnectionPoolManager.UpdateActiveTimeAsync(Context.ConnectionId);
 
-        await OnlineManager.UpdateActiveTimeAsync(Context.ConnectionId);
-        if (CurrentUser.Id.HasValue)
+        var activeConn = await OnlineManager.UpdateActiveTimeAsync(Context.ConnectionId);
+        if (activeConn == null && CurrentUser.Id.HasValue)
         {
             await LicenseQuotaManager.RenewOnlineSlotAsync(CurrentUser.Id.Value, Context.ConnectionId);
         }
