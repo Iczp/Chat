@@ -8,6 +8,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using StackExchange.Redis;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -19,6 +20,9 @@ namespace IczpNet.Chat.ConnectionPools;
 
 public class OnlineManager : RedisService, IOnlineManager//, IHostedService
 {
+    private static readonly ConcurrentDictionary<string, (long LastTicks, ConnectionPoolCacheItem Item)> _refreshThrottleCache = new();
+    private const long RefreshThrottleMs = 8000;
+
     public IOptions<ConnectionOptions> ConnectionOptions => LazyServiceProvider.LazyGetRequiredService<IOptions<ConnectionOptions>>();
     public ConnectionOptions Config => ConnectionOptions.Value;
     public ISessionUnitManager SessionUnitManager => LazyServiceProvider.LazyGetRequiredService<ISessionUnitManager>();
@@ -457,6 +461,12 @@ return 1
     {
         token.ThrowIfCancellationRequested();
 
+        var nowTicks = Environment.TickCount64;
+        if (_refreshThrottleCache.TryGetValue(connectionId, out var cached) && nowTicks - cached.LastTicks < RefreshThrottleMs)
+        {
+            return cached.Item;
+        }
+
         Logger.LogInformation($"[RefreshExpireAsync] connectionId={connectionId}");
 
         var stopwatch = Stopwatch.StartNew();
@@ -467,6 +477,7 @@ return 1
 
         if (connectionPool == null)
         {
+            _refreshThrottleCache.TryRemove(connectionId, out _);
             Logger.LogInformation("connectionPool is null,connectionId={connectionId}", connectionId);
             return null;
         }
@@ -534,6 +545,18 @@ return 1
         Logger.LogInformation("[RefreshExpireAsync]  batch.Execute, Elapsed: {Elapsed}ms", stopwatch.ElapsedMilliseconds);
 
         connectionPool.ActiveTime = now;
+
+        if (_refreshThrottleCache.Count > 20000)
+        {
+            foreach (var kv in _refreshThrottleCache)
+            {
+                if (nowTicks - kv.Value.LastTicks >= RefreshThrottleMs * 2)
+                {
+                    _refreshThrottleCache.TryRemove(kv.Key, out _);
+                }
+            }
+        }
+        _refreshThrottleCache[connectionId] = (nowTicks, connectionPool);
 
         return connectionPool;
     }

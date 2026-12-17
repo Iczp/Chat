@@ -72,6 +72,9 @@ public class MessageSentDistributedEventHandler(
     public IAiRunManager AiRunManager { get; } = aiRunManager;
     public Microsoft.Extensions.Options.IOptions<AiRunDispatcherOptions> AiRunDispatcherOptions { get; } = aiRunDispatcherOptions;
 
+    private static readonly ConcurrentDictionary<Guid, long> SessionMembersLoadedTicks = new();
+    private const long SessionMembersCacheCheckIntervalMs = 30000;
+
     private readonly ConcurrentDictionary<string, long> ExecutedMilliseconds = [];
 
     public async Task HandleEventAsync(MessageSentEto eventData)
@@ -98,8 +101,8 @@ public class MessageSentDistributedEventHandler(
 
             Logger.LogWarning("HandleEventAsync Start: MessageId={Id}, Thread={Thread}", eventData.Id, Environment.CurrentManagedThreadId);
 
-            // 分布式事件要开启工作单元
-            using var uow = UnitOfWorkManager.Begin();
+            // 分布式事件：热路径通常仅做缓存/统计，非事务性 UOW 即可避免长事务占满连接池
+            using var uow = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: false);
 
             Logger.LogWarning("After UOW: MessageId={Id}", eventData.Id);
 
@@ -224,7 +227,16 @@ public class MessageSentDistributedEventHandler(
 
     protected virtual async Task<IEnumerable<SessionUnitCacheItem>> CachingUnitsAsync(MessageCacheItem message)
     {
-        return await SessionUnitManager.LoadMembersIfNotExistsAsync(message.SessionId);
+        var nowTicks = Environment.TickCount64;
+        if (SessionMembersLoadedTicks.TryGetValue(message.SessionId, out var lastTicks) &&
+            nowTicks - lastTicks < SessionMembersCacheCheckIntervalMs)
+        {
+            return [];
+        }
+
+        var result = await SessionUnitManager.LoadMembersIfNotExistsAsync(message.SessionId);
+        SessionMembersLoadedTicks[message.SessionId] = nowTicks;
+        return result;
     }
 
     /// <summary>

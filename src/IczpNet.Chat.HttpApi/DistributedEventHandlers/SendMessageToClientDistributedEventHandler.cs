@@ -41,7 +41,7 @@ public class SendMessageToClientDistributedEventHandler(
     private static readonly Histogram<int> ConnectionsPerEvent = Meter.CreateHistogram<int>(
         "chat.realtime.target_connections", "{connection}");
 
-    private static readonly System.Threading.SemaphoreSlim ResolveGate = new(8, 8);
+    private static readonly System.Threading.SemaphoreSlim ResolveGate = new(24, 24);
 
     [UnitOfWork(isTransactional: false)]
     public override async Task HandleEventAsync(SendMessageToClientDistributedEto eventData)

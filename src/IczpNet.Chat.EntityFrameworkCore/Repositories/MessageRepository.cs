@@ -7,10 +7,12 @@ using IczpNet.Chat.MessageSections.Messages;
 using IczpNet.Chat.MessageSections.Templates;
 using IczpNet.Chat.RedEnvelopes;
 using IczpNet.Chat.SessionUnits;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
 using IczpNet.Chat.MessageSections.MessageFollowers;
+using System.Data;
 using System.Text.Json;
 using System.Diagnostics;
 using Microsoft.Extensions.Logging;
@@ -23,6 +25,7 @@ using System.Threading.Tasks;
 using Volo.Abp.EntityFrameworkCore;
 using Volo.Abp.Guids;
 using Volo.Abp.Domain.Repositories;
+using Volo.Abp.Uow;
 
 namespace IczpNet.Chat.Repositories;
 
@@ -69,32 +72,76 @@ public class MessageRepository(IDbContextProvider<ChatDbContext> dbContextProvid
         var graphMs = timer.ElapsedMilliseconds;
         var model = context.Model.FindEntityType(typeof(MessageFollower))!;
         var table = context.GetService<ISqlGenerationHelper>().DelimitIdentifier(model.GetTableName()!, model.GetSchema());
-        foreach (var chunk in links.Chunk(2048))
+        if (context.Database.GetDbConnection() is SqlConnection sqlConnection &&
+            context.Database.CurrentTransaction?.GetDbTransaction() is SqlTransaction sqlTransaction)
         {
-            var payload = JsonSerializer.Serialize(chunk.Select(x => new
+            using var dt = new DataTable();
+            dt.Columns.Add(nameof(MessageFollower.MessageId), typeof(long));
+            dt.Columns.Add(nameof(MessageFollower.SessionUnitId), typeof(Guid));
+            dt.Columns.Add(nameof(MessageFollower.IsRead), typeof(bool));
+            dt.Columns.Add(nameof(MessageFollower.ConcurrencyStamp), typeof(string));
+            dt.Columns.Add(nameof(MessageFollower.CreationTime), typeof(DateTime));
+            dt.Columns.Add(nameof(MessageFollower.CreatorId), typeof(Guid));
+            dt.Columns.Add("ExtraProperties", typeof(string));
+
+            foreach (var (owner, link) in links)
             {
-                MessageId = x.Owner.Id, x.Link.SessionUnitId, x.Link.IsRead,
-                x.Link.ConcurrencyStamp, x.Owner.CreationTime, x.Owner.CreatorId
-            }));
-            var sql = $$"""
-                INSERT INTO {{table}} ([MessageId],[SessionUnitId],[IsRead],[ConcurrencyStamp],[CreationTime],[CreatorId],[ExtraProperties])
-                SELECT [MessageId],[SessionUnitId],[IsRead],[ConcurrencyStamp],[CreationTime],[CreatorId],{1}
-                FROM OPENJSON({0}) WITH ([MessageId] bigint,[SessionUnitId] uniqueidentifier,[IsRead] bit,
-                    [ConcurrencyStamp] nvarchar(40),[CreationTime] datetime2,[CreatorId] uniqueidentifier)
-                """;
-            await context.Database.ExecuteSqlRawAsync(sql, new object[] { payload, "{}" }, cancellationToken);
+                dt.Rows.Add(
+                    owner.Id,
+                    link.SessionUnitId,
+                    link.IsRead,
+                    link.ConcurrencyStamp,
+                    owner.CreationTime,
+                    owner.CreatorId.HasValue ? owner.CreatorId.Value : DBNull.Value,
+                    "{}");
+            }
+
+            using var bulkCopy = new SqlBulkCopy(sqlConnection, SqlBulkCopyOptions.Default, sqlTransaction)
+            {
+                DestinationTableName = table,
+                BatchSize = 4096,
+                BulkCopyTimeout = 60
+            };
+            foreach (DataColumn col in dt.Columns)
+            {
+                bulkCopy.ColumnMappings.Add(col.ColumnName, col.ColumnName);
+            }
+            await bulkCopy.WriteToServerAsync(dt, cancellationToken);
+        }
+        else
+        {
+            foreach (var chunk in links.Chunk(2048))
+            {
+                var payload = JsonSerializer.Serialize(chunk.Select(x => new
+                {
+                    MessageId = x.Owner.Id, x.Link.SessionUnitId, x.Link.IsRead,
+                    x.Link.ConcurrencyStamp, x.Owner.CreationTime, x.Owner.CreatorId
+                }));
+                var sql = $$"""
+                    INSERT INTO {{table}} ([MessageId],[SessionUnitId],[IsRead],[ConcurrencyStamp],[CreationTime],[CreatorId],[ExtraProperties])
+                    SELECT [MessageId],[SessionUnitId],[IsRead],[ConcurrencyStamp],[CreationTime],[CreatorId],{1}
+                    FROM OPENJSON({0}) WITH ([MessageId] bigint,[SessionUnitId] uniqueidentifier,[IsRead] bit,
+                        [ConcurrencyStamp] nvarchar(40),[CreationTime] datetime2,[CreatorId] uniqueidentifier)
+                    """;
+                await context.Database.ExecuteSqlRawAsync(sql, new object[] { payload, "{}" }, cancellationToken);
+            }
         }
         var linksMs = timer.ElapsedMilliseconds - graphMs;
-        // Fixup restores the collections for the pending Message created events.
-        // Attach as existing rows so UOW completion cannot insert them twice.
-        foreach (var (owner, link) in links)
+        var skipFixup = LazyServiceProvider?.LazyGetService<IUnitOfWorkManager>()?.Current?.Items
+            .ContainsKey(PublishDistributedEventForMessageCreatedLocalEventHandler.SkipMessageSentPublishItemKey) == true;
+        if (!skipFixup)
         {
-            link.MessageId = owner.Id;
-            link.Message = owner;
-            var entry = context.Entry(link);
-            entry.Property(x => x.CreationTime).CurrentValue = owner.CreationTime;
-            entry.Property(x => x.CreatorId).CurrentValue = owner.CreatorId;
-            entry.State = EntityState.Unchanged;
+            // Fixup restores the collections for the pending Message created events.
+            // Attach as existing rows so UOW completion cannot insert them twice.
+            foreach (var (owner, link) in links)
+            {
+                link.MessageId = owner.Id;
+                link.Message = owner;
+                var entry = context.Entry(link);
+                entry.Property(x => x.CreationTime).CurrentValue = owner.CreationTime;
+                entry.Property(x => x.CreatorId).CurrentValue = owner.CreatorId;
+                entry.State = EntityState.Unchanged;
+            }
         }
         if (timer.ElapsedMilliseconds >= 100)
             Logger.LogInformation("Message graph {GraphMs} ms, {Rows} links {LinkMs} ms, fixup {FixupMs} ms",
