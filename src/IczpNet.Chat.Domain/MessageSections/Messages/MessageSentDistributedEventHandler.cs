@@ -82,14 +82,14 @@ public class MessageSentDistributedEventHandler(
 
             var lockerName = $"{HandlerName}-messageId-{eventData.Id}";
 
-            await using var handle = await DistributedLock.TryAcquireAsync(lockerName);
+            await using var handle = await DistributedLock.TryAcquireAsync(lockerName, TimeSpan.FromSeconds(5));
 
             Logger.LogInformation("Handle=={handle},LockerName={LockerName}", handle, lockerName);
 
             if (handle == null)
             {
-                Logger.LogInformation("Handle==null");
-                return;
+                Logger.LogWarning("Failed to acquire distributed lock {LockerName} within timeout; throwing for retry.", lockerName);
+                throw new InvalidOperationException($"Failed to acquire distributed lock '{lockerName}' for MessageId={eventData.Id}.");
             }
 
             var s = Clock.Now.Ticks - eventData.PublishTime?.Ticks ?? 0;
