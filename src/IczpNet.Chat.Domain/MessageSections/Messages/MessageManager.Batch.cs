@@ -2,6 +2,7 @@ using IczpNet.Chat.MessageSections.Templates;
 using IczpNet.Chat.SessionUnits;
 using Microsoft.Extensions.Logging;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -394,23 +395,51 @@ public partial class MessageManager
                 SessionMaxMessageIdCache.SetAsync(new SessionMaxMessageIdCacheKey(sessionId),
                     new SessionMaxMessageIdCacheItem { MaxMessageId = last.Id }, hideErrors: null, token: cacheToken),
                 Task.WhenAll(senderLatest.Select(x => SessionUnitCacheManager.UpdateLastMessageAsync(x.Sender, x.Message))));
-
-            var publishTime = Clock.Now;
-            await Task.WhenAll(items.Select(x => DistributedEventBus.PublishAsync(
-                new MessageSentEto
-                {
-                    Id = x.Message.Id,
-                    ReminderIdList = [.. x.Message.MessageReminderList.Select(r => r.SessionUnitId)],
-                    FollowerIdList = [.. x.Message.MessageFollowerList.Select(f => f.SessionUnitId)],
-                    HostName = CurrentHosted.Name,
-                    PublishTime = publishTime
-                },
-                onUnitOfWorkComplete: false,
-                useOutbox: false)));
         }
         catch (Exception ex) when (ownedUnit != null)
         {
             Logger.LogWarning(ex, "Hot window post-commit cache update failed for session {SessionId}.", sessionId);
+        }
+
+        var publishTime = Clock.Now;
+        var failedOutboxEvents = new ConcurrentBag<MessageSentEto>();
+        await Task.WhenAll(items.Select(async x =>
+        {
+            var eto = new MessageSentEto
+            {
+                Id = x.Message.Id,
+                ReminderIdList = [.. x.Message.MessageReminderList.Select(r => r.SessionUnitId)],
+                FollowerIdList = [.. x.Message.MessageFollowerList.Select(f => f.SessionUnitId)],
+                HostName = CurrentHosted.Name,
+                PublishTime = publishTime
+            };
+            try
+            {
+                await DistributedEventBus.PublishAsync(
+                    eto,
+                    onUnitOfWorkComplete: false,
+                    useOutbox: false);
+            }
+            catch (Exception pubEx)
+            {
+                Logger.LogWarning(pubEx,
+                    "Direct MessageSentEto publish failed for MessageId={MessageId}; queueing Outbox fallback.",
+                    eto.Id);
+                failedOutboxEvents.Add(eto);
+            }
+        }));
+
+        if (!failedOutboxEvents.IsEmpty)
+        {
+            using var outboxUow = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: true);
+            foreach (var eto in failedOutboxEvents)
+            {
+                await DistributedEventBus.PublishAsync(
+                    eto,
+                    onUnitOfWorkComplete: true,
+                    useOutbox: true);
+            }
+            await outboxUow.CompleteAsync(CancellationToken.None);
         }
 
         Logger.LogInformation("HotWindowBatch BatchId={BatchId} SessionId={SessionId} Count={Count} WaitPredecessorMs={Wait} TotalMs={Total}",

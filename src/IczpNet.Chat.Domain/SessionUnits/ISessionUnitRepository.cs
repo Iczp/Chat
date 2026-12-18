@@ -35,6 +35,8 @@ public interface ISessionUnitRepository : IRepository<SessionUnit, Guid>
 
     Task<int> RestoreBadgeProjectionsAsync(List<Guid> unitIds);
 
+    Task<List<Guid>> FindStaleBadgeUnitIdsAsync(int maxCount = 500, CancellationToken cancellationToken = default);
+
     /// <summary>
     /// 更新记数器
     /// </summary>

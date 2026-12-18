@@ -22,6 +22,9 @@ public class OnlineManager : RedisService, IOnlineManager//, IHostedService
 {
     private static readonly ConcurrentDictionary<string, (long LastTicks, ConnectionPoolCacheItem Item)> _refreshThrottleCache = new();
     private const long RefreshThrottleMs = 8000;
+    private const long ThrottleCleanupIntervalMs = 10000;
+    private static int _throttleCleanupRunning;
+    private static long _lastThrottleCleanupTicks;
 
     public IOptions<ConnectionOptions> ConnectionOptions => LazyServiceProvider.LazyGetRequiredService<IOptions<ConnectionOptions>>();
     public ConnectionOptions Config => ConnectionOptions.Value;
@@ -546,14 +549,24 @@ return 1
 
         connectionPool.ActiveTime = now;
 
-        if (_refreshThrottleCache.Count > 20000)
+        if (_refreshThrottleCache.Count > 20000 &&
+            nowTicks - Volatile.Read(ref _lastThrottleCleanupTicks) >= ThrottleCleanupIntervalMs &&
+            Interlocked.CompareExchange(ref _throttleCleanupRunning, 1, 0) == 0)
         {
-            foreach (var kv in _refreshThrottleCache)
+            try
             {
-                if (nowTicks - kv.Value.LastTicks >= RefreshThrottleMs * 2)
+                Volatile.Write(ref _lastThrottleCleanupTicks, nowTicks);
+                foreach (var kv in _refreshThrottleCache)
                 {
-                    _refreshThrottleCache.TryRemove(kv.Key, out _);
+                    if (nowTicks - kv.Value.LastTicks >= RefreshThrottleMs * 2)
+                    {
+                        _refreshThrottleCache.TryRemove(kv.Key, out _);
+                    }
                 }
+            }
+            finally
+            {
+                Volatile.Write(ref _throttleCleanupRunning, 0);
             }
         }
         _refreshThrottleCache[connectionId] = (nowTicks, connectionPool);
@@ -573,6 +586,7 @@ return 1
 
     public async Task<bool> DisconnectedAsync(string connectionId, CancellationToken token = default)
     {
+        _refreshThrottleCache.TryRemove(connectionId, out _);
         return await MeasureAsync(nameof(DisconnectedAsync), async () =>
         {
             var batch = Database.CreateBatch();

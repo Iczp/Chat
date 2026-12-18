@@ -569,4 +569,6 @@ public interface ISessionUnitManager
     /// <returns></returns>
     Task<FlushDirtyResult> FlushDirtyAsync(int scanSize = 5000, int jobSize = 1000);
 
+    Task<int> RecoverStaleBadgesIfRedisResetAsync(int batchSize = 500);
+
 }

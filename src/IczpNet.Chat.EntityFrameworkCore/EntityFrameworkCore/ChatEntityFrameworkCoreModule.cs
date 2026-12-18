@@ -33,14 +33,15 @@ public class ChatEntityFrameworkCoreModule : AbpModule
     public override void ConfigureServices(ServiceConfigurationContext context)
     {
         var configuration = context.Services.GetConfiguration();
+        var isRabbitMq = string.Equals(configuration["EventBus:Provider"], "RabbitMQ", System.StringComparison.OrdinalIgnoreCase);
         var durableReports = configuration.GetValue<bool>("MessageReport:DurableFactsEnabled");
         var durableAi = configuration.GetValue<bool>("AiRunDispatcher:DurableDispatchEnabled");
         var durableRealtime = configuration.GetValue<bool>("MessageOptions:DurableRealtimeDispatchEnabled");
         var durableCallCenter = configuration.GetValue<bool>("MessageOptions:DurableCallCenterDispatchEnabled");
         var durableDeveloper = configuration.GetValue<bool>("MessageOptions:DurableDeveloperDispatchEnabled");
-        if (durableReports || durableAi || durableRealtime || durableCallCenter || durableDeveloper)
+        if (isRabbitMq || durableReports || durableAi || durableRealtime || durableCallCenter || durableDeveloper)
         {
-            if (!string.Equals(configuration["EventBus:Provider"], "RabbitMQ", System.StringComparison.OrdinalIgnoreCase))
+            if (!isRabbitMq)
             {
                 throw new System.InvalidOperationException("Durable message stages require the configured RabbitMQ event bus.");
             }

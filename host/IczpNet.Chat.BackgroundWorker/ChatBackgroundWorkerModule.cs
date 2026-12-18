@@ -158,7 +158,8 @@ public class ChatBackgroundWorkerModule : AbpModule
             {
                 options.Handlers.Add(typeof(IczpNet.Chat.Developers.MessageDeveloperRequestedEventHandler));
             }
-            if (durableReports || durableAi || durableRealtime || durableCallCenter || durableDeveloper)
+            var isRabbitMq = string.Equals(configuration["EventBus:Provider"], "RabbitMQ", System.StringComparison.OrdinalIgnoreCase);
+            if (isRabbitMq || durableReports || durableAi || durableRealtime || durableCallCenter || durableDeveloper)
             {
                 options.Outboxes.Configure(ChatEntityFrameworkCoreModule.MessageOutboxName, outbox =>
                     outbox.IsSendingEnabled = !consumerOnly);

@@ -57,6 +57,8 @@ public sealed class BadgeIncrementWorker(
                         if (env?.Message != null)
                         {
                             using var scope = serviceScopeFactory.CreateScope();
+                            var unitManager = scope.ServiceProvider.GetRequiredService<ISessionUnitManager>();
+                            await unitManager.LoadMembersIfNotExistsAsync(env.Message.SessionId);
                             var cacheManager = scope.ServiceProvider.GetRequiredService<ISessionUnitCacheManager>();
                             await cacheManager.BatchIncrementAsync(env.Message, env.ReminderIds ?? [], env.FollowerIds ?? []);
                         }

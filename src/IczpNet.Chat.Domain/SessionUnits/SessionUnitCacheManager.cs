@@ -17,7 +17,10 @@ using System.Threading;
 using System.Threading.Tasks;
 using Volo.Abp;
 using Volo.Abp.BackgroundJobs;
+using Volo.Abp.DistributedLocking;
+using Volo.Abp.Domain.Repositories;
 using Volo.Abp.Json;
+using Volo.Abp.Uow;
 
 namespace IczpNet.Chat.SessionUnits;
 
@@ -43,6 +46,9 @@ public class SessionUnitCacheManager : RedisService, ISessionUnitCacheManager
     /// <param name="unitId"></param>
     /// <returns></returns>
     private RedisKey UnitHashKey(Guid unitId) => $"{SessionUnitsPrefix}{UnitKeyPattern}{unitId}";
+    private RedisKey BadgeDoneKey(Guid sessionId, long messageId) => $"{SessionUnitsPrefix}BadgeDone:{sessionId}:{messageId}";
+    private RedisKey BadgeChunkKey(Guid sessionId, long messageId) => $"{SessionUnitsPrefix}BadgeChunk:{sessionId}:{messageId}";
+    private static readonly TimeSpan BadgeIdempotencyTtl = TimeSpan.FromDays(2);
 
     /// <summary>
     /// 变更的Units,用于同步到数据库
@@ -1430,23 +1436,87 @@ return 1";
         // Use O(1) ZCARD before coalescing so 32+ concurrent large-group deliveries
         // do not flood Redis with redundant 5,803-member ZREVRANGEBYSCORE payloads.
         var memberCount = await Database.SortedSetLengthAsync(SessionMembersSetKey(message.SessionId));
-        if (memberCount == 0) return;
+        if (memberCount == 0)
+        {
+            await EnsureMembersLoadedAsync(message.SessionId);
+            memberCount = await Database.SortedSetLengthAsync(SessionMembersSetKey(message.SessionId));
+            if (memberCount == 0)
+            {
+                await ThrowIfSessionHasActiveDbMembersAsync(message.SessionId);
+                Logger.LogWarning("[BatchIncrementAsync] Session {SessionId} has 0 members in DB; skipping MessageId={MessageId}.",
+                    message.SessionId, message.Id);
+                return;
+            }
+        }
 
-        // Large groups (>512 members) coalesce concurrent increments within a short window
+        // Coalesce concurrent increments for groups of at least 128 members within a short window
         // so bursts of N messages perform 1 Redis pass instead of N * members.Count writes.
-        if (memberCount > IncrementBatchSize)
+        if (memberCount >= LargeGroupCoalesceThreshold)
         {
             await EnqueueLargeGroupIncrementAsync(message, reminderIds ?? [], followerIds ?? []);
             return;
         }
 
-        var members = (await GetRawMembersAsync(message.SessionId)).ToList();
+        var members = (await EnsureAndGetRawMembersAsync(message.SessionId)).ToList();
         if (members.Count == 0) return;
 
-        await IncrementCoalescedMembersAsync([(message, reminderIds ?? [], followerIds ?? [])], members);
+        await IncrementCoalescedMembersWithLockAsync([(message, reminderIds ?? [], followerIds ?? [])], members);
+    }
+
+    private async Task EnsureMembersLoadedAsync(Guid sessionId)
+    {
+        var unitManager = LazyServiceProvider.LazyGetService<ISessionUnitManager>();
+        if (unitManager != null)
+        {
+            await unitManager.LoadMembersIfNotExistsAsync(sessionId);
+        }
+    }
+
+    private async Task<List<KeyValuePair<SessionUnitElement, MemberScore>>> EnsureAndGetRawMembersAsync(Guid sessionId)
+    {
+        var members = (await GetRawMembersAsync(sessionId)).ToList();
+        if (members.Count > 0)
+        {
+            return members;
+        }
+
+        await EnsureMembersLoadedAsync(sessionId);
+        members = (await GetRawMembersAsync(sessionId)).ToList();
+        if (members.Count == 0)
+        {
+            await ThrowIfSessionHasActiveDbMembersAsync(sessionId);
+            Logger.LogWarning("[BatchIncrementAsync] Session {SessionId} resolved 0 members in DB.", sessionId);
+        }
+        return members;
+    }
+
+    private async Task ThrowIfSessionHasActiveDbMembersAsync(Guid sessionId)
+    {
+        var repo = LazyServiceProvider.LazyGetService<ISessionUnitRepository>();
+        if (repo == null) return;
+
+        var uowManager = LazyServiceProvider.LazyGetService<IUnitOfWorkManager>();
+        bool hasDbMembers;
+        if (uowManager != null && uowManager.Current == null)
+        {
+            using var uow = uowManager.Begin(requiresNew: true, isTransactional: false);
+            hasDbMembers = await repo.AnyAsync(x => x.SessionId == sessionId && x.Setting.IsEnabled && !x.Setting.IsKilled);
+            await uow.CompleteAsync();
+        }
+        else
+        {
+            hasDbMembers = await repo.AnyAsync(x => x.SessionId == sessionId && x.Setting.IsEnabled && !x.Setting.IsKilled);
+        }
+
+        if (hasDbMembers)
+        {
+            throw new InvalidOperationException(
+                $"Session {sessionId} has active members in SQL Server, but Redis member cache is still empty after reload.");
+        }
     }
 
     private const int IncrementBatchSize = 512;
+    private const int LargeGroupCoalesceThreshold = 128;
     private const int LargeGroupCoalesceWindowMs = 100;
     private const int LargeGroupMaxCoalescedMessages = 64;
     private static readonly SemaphoreSlim LargeGroupWrites = new(1, 1);
@@ -1510,11 +1580,11 @@ return 1";
                 await LargeGroupWrites.WaitAsync().ConfigureAwait(false);
                 try
                 {
-                    var members = (await GetRawMembersAsync(sessionId)).ToList();
+                    var members = await EnsureAndGetRawMembersAsync(sessionId);
                     if (members.Count > 0)
                     {
                         var items = batch.Select(x => (x.Message, x.ReminderIds, x.FollowerIds)).ToList();
-                        await IncrementCoalescedMembersAsync(items, members);
+                        await IncrementCoalescedMembersWithLockAsync(items, members);
                     }
                 }
                 finally
@@ -1537,9 +1607,119 @@ return 1";
         }
     }
 
-    private async Task IncrementCoalescedMembersAsync(
+    private async Task IncrementCoalescedMembersWithLockAsync(
         List<(MessageCacheItem Message, List<Guid> ReminderIds, List<Guid> FollowerIds)> items,
         List<KeyValuePair<SessionUnitElement, MemberScore>> members)
+    {
+        if (items.Count == 0 || members.Count == 0) return;
+
+        var sessionId = items[0].Message.SessionId;
+        var distributedLock = LazyServiceProvider.LazyGetService<IAbpDistributedLock>();
+        if (distributedLock != null && distributedLock is not NullAbpDistributedLock)
+        {
+            await using var handle = await distributedLock.TryAcquireAsync($"Chat:BadgeSession:{sessionId}", TimeSpan.FromSeconds(15));
+            if (handle == null)
+            {
+                throw new InvalidOperationException($"Failed to acquire badge increment lock for session {sessionId}.");
+            }
+            await IncrementCoalescedMembersIdempotentAsync(items, members);
+            return;
+        }
+
+        await IncrementCoalescedMembersIdempotentAsync(items, members);
+    }
+
+    private async Task IncrementCoalescedMembersIdempotentAsync(
+        List<(MessageCacheItem Message, List<Guid> ReminderIds, List<Guid> FollowerIds)> items,
+        List<KeyValuePair<SessionUnitElement, MemberScore>> members)
+    {
+        var sessionId = items[0].Message.SessionId;
+        var uniqueItems = items
+            .GroupBy(x => x.Message.Id)
+            .Select(g => g.First())
+            .ToList();
+
+        var doneKeys = uniqueItems.Select(x => BadgeDoneKey(sessionId, x.Message.Id)).ToArray();
+        var doneFlags = await Database.StringGetAsync(doneKeys);
+
+        var pendingItems = new List<(MessageCacheItem Message, List<Guid> ReminderIds, List<Guid> FollowerIds)>(uniqueItems.Count);
+        for (var i = 0; i < uniqueItems.Count; i++)
+        {
+            if (!doneFlags[i].HasValue)
+            {
+                pendingItems.Add(uniqueItems[i]);
+            }
+        }
+
+        if (pendingItems.Count == 0)
+        {
+            Logger.LogDebug("[BatchIncrementAsync] All {Count} message(s) already applied for SessionId={SessionId}; skipping duplicate.",
+                uniqueItems.Count, sessionId);
+            return;
+        }
+
+        // Check whether any pending message has partial chunks from an interrupted previous attempt.
+        var chunkCheckBatch = Database.CreateBatch();
+        var chunkTasks = pendingItems
+            .Select(x => chunkCheckBatch.HashGetAllAsync(BadgeChunkKey(sessionId, x.Message.Id)))
+            .ToArray();
+        chunkCheckBatch.Execute();
+        var chunkResults = await Task.WhenAll(chunkTasks);
+
+        var resumeItems = new List<((MessageCacheItem Message, List<Guid> ReminderIds, List<Guid> FollowerIds) Item, HashSet<int> CompletedChunks)>();
+        var freshItems = new List<(MessageCacheItem Message, List<Guid> ReminderIds, List<Guid> FollowerIds)>();
+        for (var i = 0; i < pendingItems.Count; i++)
+        {
+            var entries = chunkResults[i];
+            if (entries.Length > 0)
+            {
+                var completed = new HashSet<int>();
+                foreach (var entry in entries)
+                {
+                    if (int.TryParse(entry.Name.ToString(), out var chunkIdx))
+                    {
+                        completed.Add(chunkIdx);
+                    }
+                }
+                resumeItems.Add((pendingItems[i], completed));
+            }
+            else
+            {
+                freshItems.Add(pendingItems[i]);
+            }
+        }
+
+        foreach (var (item, completedChunks) in resumeItems)
+        {
+            await IncrementCoalescedMembersAsync([item], members, completedChunks);
+            await MarkBadgeDoneAsync(sessionId, [item.Message.Id]);
+        }
+
+        if (freshItems.Count > 0)
+        {
+            await IncrementCoalescedMembersAsync(freshItems, members, null);
+            await MarkBadgeDoneAsync(sessionId, freshItems.Select(x => x.Message.Id).ToList());
+        }
+    }
+
+    private async Task MarkBadgeDoneAsync(Guid sessionId, List<long> messageIds)
+    {
+        if (messageIds.Count == 0) return;
+        var batch = Database.CreateBatch();
+        var tasks = new List<Task>(messageIds.Count * 2);
+        foreach (var msgId in messageIds)
+        {
+            tasks.Add(batch.StringSetAsync(BadgeDoneKey(sessionId, msgId), "1", BadgeIdempotencyTtl));
+            tasks.Add(batch.KeyDeleteAsync(BadgeChunkKey(sessionId, msgId)));
+        }
+        batch.Execute();
+        await Task.WhenAll(tasks);
+    }
+
+    private async Task IncrementCoalescedMembersAsync(
+        List<(MessageCacheItem Message, List<Guid> ReminderIds, List<Guid> FollowerIds)> items,
+        List<KeyValuePair<SessionUnitElement, MemberScore>> members,
+        HashSet<int> completedChunks = null)
     {
         if (items.Count == 0) return;
 
@@ -1619,18 +1799,29 @@ return 1";
 
         stopwatch.Restart();
 
-        var batch = Database.CreateBatch();
+        var batch = Database.CreateTransaction();
         var queued = 0;
+        var chunkIndex = 0;
+        var skippingChunk = completedChunks != null && completedChunks.Contains(0);
         var ticks = new DateTimeOffset(latestMessage.CreationTime).ToUnixTimeMilliseconds();
         foreach (var item in members)
         {
             if (queued == IncrementBatchSize)
             {
-                await DrainAsync(batch);
-                batch = Database.CreateBatch();
+                if (!skippingChunk)
+                {
+                    await CommitChunkTransactionAsync(batch, sessionId, items, chunkIndex);
+                }
+                batch = Database.CreateTransaction();
                 queued = 0;
+                chunkIndex++;
+                skippingChunk = completedChunks != null && completedChunks.Contains(chunkIndex);
             }
             queued++;
+            if (skippingChunk)
+            {
+                continue;
+            }
             var element = item.Key;
             var unitId = element.SessionUnitId;
             var ownerId = element.OwnerId;
@@ -1754,16 +1945,36 @@ return 1";
 
         }
         // SessionMembers
-        Expire(batch, SessionMembersSetKey(sessionId), CacheExpire);
-        await DrainAsync(batch);
-
-        async Task DrainAsync(IBatch pending)
+        if (!skippingChunk)
         {
-            // A response on this Redis connection bounds outstanding pipelined writes.
-            // Do not replay non-idempotent increments on ambiguous timeouts.
-            var tail = pending.KeyExistsAsync(SessionMembersSetKey(sessionId));
-            pending.Execute();
-            await tail;
+            Expire(batch, SessionMembersSetKey(sessionId), CacheExpire);
+            await CommitChunkTransactionAsync(batch, sessionId, items, chunkIndex);
+        }
+
+        async Task CommitChunkTransactionAsync(
+            ITransaction tran,
+            Guid targetSessionId,
+            List<(MessageCacheItem Message, List<Guid> ReminderIds, List<Guid> FollowerIds)> chunkItems,
+            int idx)
+        {
+            // Bind chunk precondition + checkpoint into the same Redis MULTI/EXEC transaction
+            // so increments and chunk progress commit atomically per chunk.
+            tran.AddCondition(Condition.HashNotExists(BadgeChunkKey(targetSessionId, chunkItems[0].Message.Id), idx));
+            foreach (var ci in chunkItems)
+            {
+                var ck = BadgeChunkKey(targetSessionId, ci.Message.Id);
+                _ = tran.HashSetAsync(ck, idx, 1);
+                if (idx == 0)
+                {
+                    _ = tran.KeyExpireAsync(ck, BadgeIdempotencyTtl);
+                }
+            }
+            var committed = await tran.ExecuteAsync();
+            if (!committed)
+            {
+                Logger.LogDebug("[BatchIncrementAsync] Chunk {ChunkIndex} skipped atomically (already committed) for SessionId={SessionId}.",
+                    idx, targetSessionId);
+            }
         }
 
         Logger.LogInformation("[{method}] executed, lastMessageId:{lastMessageId}, coalesced:{coalesced}, Elapsed:{Elapsed}ms",
@@ -3092,5 +3303,17 @@ return 0";
             }
             batch.Execute();
         }
+    }
+
+    private RedisKey DirtyRecoverySentinelKey() => $"{SessionUnitsPrefix}DirtyRecoverySentinel";
+
+    public async Task<bool> HasDirtyRecoverySentinelAsync()
+    {
+        return await Database.KeyExistsAsync(DirtyRecoverySentinelKey());
+    }
+
+    public async Task SetDirtyRecoverySentinelAsync()
+    {
+        await Database.StringSetAsync(DirtyRecoverySentinelKey(), "1");
     }
 }

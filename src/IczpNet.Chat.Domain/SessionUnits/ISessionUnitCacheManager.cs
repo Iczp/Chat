@@ -584,4 +584,8 @@ public interface ISessionUnitCacheManager
     Task UpdateFlushDirtyProgressAsync(string processingKey, int affect, long elapsedMilliseconds);
 
     Task<FlushDirtyProgress> GetFlushDirtyProgressAsync(string processingKey);
+
+    Task<bool> HasDirtyRecoverySentinelAsync();
+
+    Task SetDirtyRecoverySentinelAsync();
 }

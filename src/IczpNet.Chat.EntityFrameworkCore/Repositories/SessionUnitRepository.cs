@@ -387,14 +387,40 @@ public class SessionUnitRepository(IDbContextProvider<ChatDbContext> dbContextPr
         return persisted + await RestoreBadgeProjectionsAsync(staleWithKnownBaseline);
     }
 
+    public async Task<List<Guid>> FindStaleBadgeUnitIdsAsync(int maxCount = 500, CancellationToken cancellationToken = default)
+    {
+        var context = await GetDbContextAsync();
+        var recentCutoff = DateTime.UtcNow.AddDays(-7);
+        return await context.SessionUnit
+            .IgnoreAutoIncludes()
+            .AsNoTracking()
+            .Where(unit =>
+                unit.SessionId.HasValue &&
+                unit.Session.LastMessageId.HasValue &&
+                unit.Session.LastMessageSeq > 0 &&
+                unit.Setting.IsEnabled &&
+                !unit.Setting.IsKilled &&
+                !unit.Session.IsDeleted &&
+                unit.Setting.BadgeAppliedSeq < unit.Session.LastMessageSeq &&
+                (!unit.LastModificationTime.HasValue || unit.LastModificationTime >= recentCutoff))
+            .OrderBy(unit => unit.Id)
+            .Select(unit => unit.Id)
+            .Take(maxCount)
+            .ToListAsync(cancellationToken);
+    }
+
     [UnitOfWork(true)]
     public async Task<int> RestoreBadgeProjectionsAsync(List<Guid> unitIds)
     {
         if (unitIds.Count == 0) return 0;
 
         var context = await GetDbContextAsync();
-        var units = context.SessionUnit.IgnoreAutoIncludes().Where(unit => unitIds.Contains(unit.Id) && unit.SessionId.HasValue &&
-            unit.Setting.ClearBadgeSessionSeq.HasValue);
+        var units = context.SessionUnit.IgnoreAutoIncludes().Where(unit =>
+            unitIds.Contains(unit.Id) &&
+            unit.SessionId.HasValue &&
+            unit.Setting.IsEnabled &&
+            !unit.Setting.IsKilled &&
+            !unit.Session.IsDeleted);
         var settings = units.Select(unit => new { unit.Setting, SessionHead = unit.Session.LastMessageSeq });
         await settings.ExecuteUpdateAsync(setters =>
             setters.SetProperty(row => row.Setting.BadgeAppliedSeq, row => row.SessionHead));
@@ -421,7 +447,7 @@ public class SessionUnitRepository(IDbContextProvider<ChatDbContext> dbContextPr
                     (scope.ReadSessionSeq > 0 ? message.SessionSeq > scope.ReadSessionSeq ||
                         (message.SessionSeq == 0 && message.Id > scope.Unit.Setting.ReadMessageId) :
                         message.Id > scope.Unit.Setting.ReadMessageId)) &&
-                (scope.Unit.Setting.ClearBadgeSessionSeq == 0 || message.SessionSeq > scope.Unit.Setting.ClearBadgeSessionSeq) &&
+                (!scope.Unit.Setting.ClearBadgeSessionSeq.HasValue || scope.Unit.Setting.ClearBadgeSessionSeq == 0 || message.SessionSeq > scope.Unit.Setting.ClearBadgeSessionSeq) &&
                 message.SessionSeq <= scope.Unit.Setting.BadgeAppliedSeq &&
                 !message.DeletedList.Any(record => record.SessionUnitId == scope.Unit.Id)
             select new { UnitId = scope.Unit.Id, message.Id, message.IsPrivate, message.IsRemindAll };
@@ -450,6 +476,7 @@ public class SessionUnitRepository(IDbContextProvider<ChatDbContext> dbContextPr
             select new
             {
                 Unit = unit,
+                SessionLastMessageId = unit.Session.LastMessageId,
                 PublicBadge = total.PublicBadge ?? 0,
                 PrivateBadge = total.PrivateBadge ?? 0,
                 RemindAllCount = total.RemindAllCount ?? 0,
@@ -459,6 +486,10 @@ public class SessionUnitRepository(IDbContextProvider<ChatDbContext> dbContextPr
         foreach (var row in restored)
         {
             var entry = context.Entry(row.Unit);
+            if (row.SessionLastMessageId.HasValue)
+            {
+                entry.Property(unit => unit.LastMessageId).CurrentValue = row.SessionLastMessageId;
+            }
             entry.Property(unit => unit.PublicBadge).CurrentValue = row.PublicBadge;
             entry.Property(unit => unit.PrivateBadge).CurrentValue = row.PrivateBadge;
             entry.Property(unit => unit.RemindAllCount).CurrentValue = row.RemindAllCount;

@@ -72,8 +72,6 @@ public class MessageSentDistributedEventHandler(
     public IAiRunManager AiRunManager { get; } = aiRunManager;
     public Microsoft.Extensions.Options.IOptions<AiRunDispatcherOptions> AiRunDispatcherOptions { get; } = aiRunDispatcherOptions;
 
-    private static readonly ConcurrentDictionary<Guid, long> SessionMembersLoadedTicks = new();
-    private const long SessionMembersCacheCheckIntervalMs = 30000;
 
     private readonly ConcurrentDictionary<string, long> ExecutedMilliseconds = [];
 
@@ -113,8 +111,7 @@ public class MessageSentDistributedEventHandler(
                 var message = await FindWithRetryAsync(eventData.Id);
                 if (message == null)
                 {
-                    Logger.LogError("Message is Null: MessageId={Id}", eventData.Id);
-                    return;
+                    throw new InvalidOperationException($"Message {eventData.Id} was not found after retrying.");
                 }
 
                 Logger.LogWarning("MessageRepository.GetAsync: MessageId={Id}", message.Id);
@@ -123,8 +120,7 @@ public class MessageSentDistributedEventHandler(
                     ?? (await MessageManager.GetOrAddManyCacheAsync([eventData.Id])).FirstOrDefault().Value;
                 if (messageCacheItem == null)
                 {
-                    Logger.LogError("MessageCacheItem is Null after GetOrAddManyCacheAsync: MessageId={Id}", eventData.Id);
-                    return;
+                    throw new InvalidOperationException($"Message cache item {eventData.Id} could not be loaded.");
                 }
             }
 
@@ -132,7 +128,8 @@ public class MessageSentDistributedEventHandler(
             if (!eventData.RealtimeDispatched)
             {
                 await MeasureAsync($"{nameof(PublishSendToClientDistributedAsync)}", () =>
-                    PublishSendToClientDistributedAsync(messageCacheItem, eventData.ReminderIdList, eventData.FollowerIdList));
+                    PublishSendToClientDistributedAsync(messageCacheItem, eventData.ReminderIdList, eventData.FollowerIdList),
+                    throwOnError: true);
             }
 
             //统计消息
@@ -142,10 +139,10 @@ public class MessageSentDistributedEventHandler(
             }
 
             //缓存会话单元计数增量
-            await MeasureAsync($"{nameof(CachingUnitsAsync)}", () => CachingUnitsAsync(messageCacheItem));
+            await MeasureAsync($"{nameof(CachingUnitsAsync)}", () => CachingUnitsAsync(messageCacheItem), throwOnError: true);
 
             //// 批量更新缓存中的会话单元计数
-            await MeasureAsync($"{nameof(BatchIncrementForCacheAsync)}", () => BatchIncrementForCacheAsync(messageCacheItem, eventData.ReminderIdList, eventData.FollowerIdList));
+            await MeasureAsync($"{nameof(BatchIncrementForCacheAsync)}", () => BatchIncrementForCacheAsync(messageCacheItem, eventData.ReminderIdList, eventData.FollowerIdList), throwOnError: true);
 
             // 后台任务:数据库会话单元计数增量
             //await MeasureAsync($"{nameof(EnqueueSessionUnitIncrementJobAsync)}", () => EnqueueSessionUnitIncrementJobAsync(messageCacheItem, eventData.ReminderIdList, eventData.FollowerIdList));
@@ -195,7 +192,7 @@ public class MessageSentDistributedEventHandler(
         return null;
     }
 
-    protected virtual async Task<T> MeasureAsync<T>(string name, Func<Task<T>> func)
+    protected virtual async Task<T> MeasureAsync<T>(string name, Func<Task<T>> func, bool throwOnError = false)
     {
         try
         {
@@ -208,7 +205,11 @@ public class MessageSentDistributedEventHandler(
         }
         catch (Exception ex)
         {
-            Logger.LogError("Exe: {name} Error:{ex}", name, ex);
+            Logger.LogError(ex, "Exe: {name} Error:{Message}", name, ex.Message);
+            if (throwOnError)
+            {
+                throw;
+            }
             return default;
         }
     }
@@ -227,16 +228,7 @@ public class MessageSentDistributedEventHandler(
 
     protected virtual async Task<IEnumerable<SessionUnitCacheItem>> CachingUnitsAsync(MessageCacheItem message)
     {
-        var nowTicks = Environment.TickCount64;
-        if (SessionMembersLoadedTicks.TryGetValue(message.SessionId, out var lastTicks) &&
-            nowTicks - lastTicks < SessionMembersCacheCheckIntervalMs)
-        {
-            return [];
-        }
-
-        var result = await SessionUnitManager.LoadMembersIfNotExistsAsync(message.SessionId);
-        SessionMembersLoadedTicks[message.SessionId] = nowTicks;
-        return result;
+        return await SessionUnitManager.LoadMembersIfNotExistsAsync(message.SessionId);
     }
 
     /// <summary>

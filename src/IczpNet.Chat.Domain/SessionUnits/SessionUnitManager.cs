@@ -1752,4 +1752,61 @@ public class SessionUnitManager(
             ProcessingKey = jobs.FirstOrDefault()?.ProcessingKey,
         };
     }
+
+    public virtual async Task<int> RecoverStaleBadgesIfRedisResetAsync(int batchSize = 500)
+    {
+        if (await SessionUnitCacheManager.HasDirtyRecoverySentinelAsync())
+        {
+            return 0;
+        }
+
+        var distributedLock = LazyServiceProvider.LazyGetService<Volo.Abp.DistributedLocking.IAbpDistributedLock>();
+        Volo.Abp.DistributedLocking.IAbpDistributedLockHandle handle = null;
+        if (distributedLock != null && distributedLock is not Volo.Abp.DistributedLocking.NullAbpDistributedLock)
+        {
+            handle = await distributedLock.TryAcquireAsync("Chat:DirtyPersistence", TimeSpan.FromSeconds(10));
+            if (handle == null)
+            {
+                return 0;
+            }
+        }
+
+        try
+        {
+            if (await SessionUnitCacheManager.HasDirtyRecoverySentinelAsync())
+            {
+                return 0;
+            }
+
+            var totalRestored = 0;
+            using (var uow = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: true,
+                isolationLevel: System.Data.IsolationLevel.RepeatableRead))
+            {
+                var staleIds = await Repository.FindStaleBadgeUnitIdsAsync(batchSize);
+                if (staleIds.Count > 0)
+                {
+                    totalRestored = await Repository.RestoreBadgeProjectionsAsync(staleIds);
+                }
+                await uow.CompleteAsync();
+
+                if (staleIds.Count < batchSize)
+                {
+                    await SessionUnitCacheManager.SetDirtyRecoverySentinelAsync();
+                }
+            }
+            if (totalRestored > 0)
+            {
+                Logger.LogWarning("[RecoverStaleBadgesIfRedisResetAsync] Restored {Count} session unit badge projections from SQL Server after Redis reset.",
+                    totalRestored);
+            }
+            return totalRestored;
+        }
+        finally
+        {
+            if (handle != null)
+            {
+                await handle.DisposeAsync();
+            }
+        }
+    }
 }
